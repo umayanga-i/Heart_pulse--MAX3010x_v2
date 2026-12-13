@@ -1,0 +1,8 @@
+fastapi==0.135.1
+uvicorn==0.41.0
+python-multipart==0.0.22
+numpy==2.4.2
+scipy==1.17.1
+pandas==3.0.1
+matplotlib==3.10.8
+plotly==6.6.0
