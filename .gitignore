@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+.venv/
+node_modules/
+data/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+playwright-report/
+test-results/
+*.tar.gz
+.examples/esp32.ino
+/examples/device/ppg_recorder_s3/config.h

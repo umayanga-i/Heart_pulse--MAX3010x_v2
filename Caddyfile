@@ -1,0 +1,13 @@
+{
+	acme_ca https://acme-v02.api.letsencrypt.org/directory
+	preferred_chains {
+		root_common_name "ISRG Root X1"
+	}
+}
+
+{$DOMAIN} {
+	request_body {
+		max_size 11MB
+	}
+	reverse_proxy app:8000
+}

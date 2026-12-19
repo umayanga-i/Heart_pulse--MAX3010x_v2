@@ -8,14 +8,19 @@ Usage:
   python analyze.py subject01.csv --no-show            # save PNGs only (no window)
 """
 import argparse
+import re
+import os
+import matplotlib
+
+# Imports are always headless. Only the interactive CLI selects a GUI backend.
+matplotlib.use("Agg")
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from matplotlib.ticker import FuncFormatter, MultipleLocator
-from matplotlib.widgets import Slider
 from scipy.signal import butter, filtfilt, find_peaks
 
-FS = 200.0  # must match SAMPLE_RATE in the firmware
+MAX_SAMPLES = 500_000  # bound processing memory on the 2 GB server
 
 
 # ---------- time-axis helpers ----------
@@ -40,34 +45,112 @@ def set_time_axis(ax, span_s):
 
 
 # ---------- load + QC ----------
-def load(path, start, end):
-    df = pd.read_csv(path)
-    gaps = int((df.idx.diff().dropna() != 1).sum())
-    t_sensor = df.idx.values / FS
-    host = df.host_time.values
-    print(f"Samples: {len(df)}   index gaps: {gaps}")
-    print(f"Sensor time {len(df)/FS:.1f}s  vs  host time {host[-1]-host[0]:.1f}s")
+def _rate(value):
+    try:
+        value = float(value)
+        return value if np.isfinite(value) and 10 < value <= 5000 else None
+    except (TypeError, ValueError):
+        return None
 
-    t = t_sensor - t_sensor[0]
-    m = np.ones(len(df), bool)
-    if start is not None: m &= t >= start
-    if end is not None:   m &= t <= end
-    df, t = df[m], t[m]
-    ir = df.ir.values.astype(float)
-    if ir.max() >= 262143: print("WARNING: IR saturated, lower LED brightness")
-    if ir.mean() < 20000:  print("WARNING: low IR, finger missing or LED too dim")
-    return t, ir
+
+def _read(path, fs=None):
+    metadata = {}
+    with open(path, encoding="utf-8-sig") as stream:
+        for line in stream:
+            if not line.startswith("#"):
+                break
+            metadata.update(re.findall(r"(\w+)=([^\s]+)", line))
+    try:
+        df = pd.read_csv(path, comment="#", encoding="utf-8-sig",
+                         usecols=lambda c: c in ("ir", "idx", "host_time"), nrows=MAX_SAMPLES+1)
+    except (ValueError, pd.errors.ParserError, pd.errors.EmptyDataError, UnicodeError) as exc:
+        raise ValueError("Please upload a CSV with a numeric ir column.") from exc
+    if "ir" not in df or len(df) < 2:
+        raise ValueError("CSV needs a numeric ir column and at least two samples.")
+    if len(df) > MAX_SAMPLES:
+        raise ValueError(f"Recording exceeds {MAX_SAMPLES:,} samples; split it into smaller recordings.")
+    try:
+        ir = pd.to_numeric(df["ir"], errors="raise").to_numpy(dtype=float)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("The ir column must contain only finite numeric samples.") from exc
+    if not np.isfinite(ir).all():
+        raise ValueError("The ir column must contain only finite numeric samples.")
+    if fs is not None and _rate(fs) is None:
+        raise ValueError("Sampling rate must be greater than 10 and at most 5000 Hz.")
+    host_rate = None
+    if "host_time" in df:
+        host = pd.to_numeric(df["host_time"], errors="coerce").to_numpy(dtype=float)
+        if np.isfinite(host).all() and np.all(np.diff(host) > 0):
+            host_rate = _rate((len(host)-1)/(host[-1]-host[0]))
+    candidates = [(fs, "forced"), (metadata.get("fs_measured"), "measured"),
+                  (host_rate, "host_time"), (metadata.get("fs_nominal"), "nominal"), (200, "default")]
+    rate, source = next((_rate(v), label) for v, label in candidates if _rate(v) is not None)
+    warnings = []
+    indices = np.arange(len(ir), dtype=float)
+    if "idx" in df:
+        idx = pd.to_numeric(df["idx"], errors="coerce").to_numpy(dtype=float)
+        if np.isfinite(idx).all() and np.all(np.diff(idx) > 0) and np.all(idx == np.floor(idx)):
+            indices = idx - idx[0]
+            gaps = int(np.count_nonzero(np.diff(idx) != 1))
+            if gaps:
+                warnings.append(f"Sample counter has {gaps} gaps; inspect recording continuity.")
+        else:
+            warnings.append("Unusable sample counter; using consecutive sample times.")
+    return indices/rate, ir, rate, source, warnings
+
+
+def load(path, start=None, end=None, fs=None):
+    """CLI-compatible loader; use analyze_file for metadata and warnings."""
+    t, ir, _, _, _ = _read(path, fs)
+    mask = np.ones(len(t), dtype=bool)
+    if start is not None: mask &= t >= start
+    if end is not None: mask &= t <= end
+    return t[mask], ir[mask]
+
+
+def analyze_file(csv_path, start=None, end=None, fs=None):
+    t, ir, fs, source, warnings = _read(csv_path, fs)
+    duration, total = float(t[-1]+1/fs), len(t)
+    for value in (start, end):
+        if value is not None and (not np.isfinite(value) or value < 0):
+            raise ValueError("Analysis times must be finite, non-negative seconds.")
+    if start is not None and end is not None and start >= end:
+        raise ValueError("Analysis end must be after its start.")
+    mask = np.ones(len(t), dtype=bool)
+    if start is not None: mask &= t >= start
+    if end is not None: mask &= t <= end
+    t, ir = t[mask], ir[mask]
+    if len(t) <= 15:
+        raise ValueError("Selected range is too short for the filter; select more samples.")
+    if ir.max() >= 262143:
+        warnings.append("IR saturated; lower LED brightness and check the signal.")
+    if ir.mean() < 20000:
+        warnings.append("Low IR: finger missing or LED too dim (low IR signal).")
+    if np.ptp(ir) == 0:
+        warnings.append("Constant IR signal; check finger contact and sensor settings.")
+    ppg, peaks, ibi, _, valid = process(ir, fs)
+    t_ibi = t[peaks[1:]]
+    summary = summarize(ibi, valid, len(peaks))
+    if len(peaks) < 5 or valid.sum() < 2:
+        warnings.append("Too few usable beats for estimates; record a longer, steady signal (at least 5 beats).")
+    hr = 60000.0 / ibi
+    smooth = pd.Series(np.where(valid, hr, np.nan)).rolling(10, center=True, min_periods=3).mean().to_numpy()
+    hr_smooth = np.array([float(v) if np.isfinite(v) else None for v in smooth], dtype=object)
+    return dict(t=t, ppg=ppg, peaks=peaks, ibi=ibi, t_ibi=t_ibi, valid_ibi=valid,
+                hr=hr, hr_smooth=hr_smooth, summary=summary, warnings=warnings,
+                fs=fs, fs_source=source, duration=duration, total_samples=total)
 
 
 # ---------- processing ----------
-def process(ir):
-    b, a = butter(2, [0.5, 5.0], btype="band", fs=FS)
-    ppg = -filtfilt(b, a, ir)              # invert: more blood = less reflected light
-    ppg = (ppg - np.mean(ppg)) / np.std(ppg)
+def process(ir, fs):
+    b, a = butter(2, [0.5, 5.0], btype="band", fs=fs)
+    ppg = np.zeros(len(ir)) if np.ptp(ir) == 0 else -filtfilt(b, a, ir)              # invert: more blood = less reflected light
+    std = np.std(ppg)
+    ppg = (ppg - np.mean(ppg)) / std if std > 0 else np.zeros(len(ir))
 
-    peaks, _ = find_peaks(ppg, distance=int(0.3 * FS), prominence=0.5)
-    ibi = np.diff(peaks) / FS * 1000.0     # ms
-    t_ibi = peaks[1:] / FS                 # time of the beat ending each interval
+    peaks, _ = find_peaks(ppg, distance=int(0.3 * fs), prominence=0.5)
+    ibi = np.diff(peaks) / fs * 1000.0     # ms
+    t_ibi = peaks[1:] / fs                 # time of the beat ending each interval
 
     med = pd.Series(ibi).rolling(5, center=True, min_periods=1).median().values
     valid = np.abs(ibi - med) < 0.2 * med
@@ -76,21 +159,25 @@ def process(ir):
 
 def summarize(ibi, valid, n_peaks):
     x = ibi[valid]
-    print(f"Beats: {n_peaks}  used: {valid.sum()}  rejected: {(~valid).sum()}")
-    print(f"Mean HR: {60000/x.mean():.1f} bpm   SDNN: {x.std(ddof=1):.1f} ms   "
-          f"RMSSD: {np.sqrt(np.mean(np.diff(x)**2)):.1f} ms   (PRV, not ECG-HRV)")
+    result = dict(beats=int(n_peaks), beats_used=int(valid.sum()),
+                  beats_rejected=int((~valid).sum()), mean_hr_bpm=None, sdnn_ms=None, rmssd_ms=None)
+    if n_peaks >= 5 and len(x) >= 2:
+        result.update(mean_hr_bpm=float(60000/x.mean()), sdnn_ms=float(x.std(ddof=1)),
+                      rmssd_ms=float(np.sqrt(np.mean(np.diff(x)**2))))
+    return result
 
 
 # ---------- plotting ----------
-def overview_figure(t, ppg, peaks, ibi, t_ibi, valid):
+def overview_figure(t, ppg, peaks, ibi, t_ibi, valid, fs=200):
     dur = t[-1] - t[0]
-    step = max(1, int(FS / 50))  # signal is band-limited to 5 Hz, 50 Hz display is plenty
+    step = max(1, int(fs / 50))  # signal is band-limited to 5 Hz, 50 Hz display is plenty
     hr = 60000.0 / ibi
     hr_smooth = pd.Series(np.where(valid, hr, np.nan)).rolling(10, center=True, min_periods=3).mean()
 
     fig, axs = plt.subplots(3, 1, figsize=(14, 8), sharex=True,
                             gridspec_kw={"height_ratios": [2, 1.3, 1.3]})
     axs[0].plot(t[::step], ppg[::step], lw=0.6, color="tab:blue")
+    axs[0].plot(t[peaks], ppg[peaks], "rv", ms=3)
     axs[0].set_ylabel("PPG (a.u.)"); axs[0].set_title("Overview")
 
     axs[1].plot(t_ibi[valid], hr[valid], ".", ms=3, color="tab:gray", alpha=0.6, label="beat-to-beat")
@@ -112,6 +199,7 @@ def overview_figure(t, ppg, peaks, ibi, t_ibi, valid):
 
 def zoom_figure(t, ppg, peaks, window, save_prefix=None, show=True):
     """Scrollable zoom window with a slider."""
+    from matplotlib.widgets import Slider
     t0, t1 = t[0], t[-1]
     window = min(window, t1 - t0)
     fig, ax = plt.subplots(figsize=(14, 4.5))
@@ -160,16 +248,25 @@ def main():
     p.add_argument("--no-show", action="store_true", help="save PNGs without opening windows")
     args = p.parse_args()
 
-    t, ir = load(args.csv, args.start, args.end)
-    ppg, peaks, ibi, t_ibi, valid = process(ir)
-    summarize(ibi, valid, len(peaks))
+    if args.window <= 0 or not np.isfinite(args.window):
+        p.error("--window must be a positive number")
+    if not args.no_show:
+        # Select a GUI only on explicit interactive execution, never on import.
+        backend = os.environ.get("PPG_GUI_BACKEND", "TkAgg")
+        plt.switch_backend(backend)
+    result = analyze_file(args.csv, args.start, args.end)
+    t, ppg, peaks, ibi, t_ibi, valid = (result[k] for k in ("t", "ppg", "peaks", "ibi", "t_ibi", "valid_ibi"))
+    print(result["summary"])
+    for warning in result["warnings"]: print("WARNING:", warning)
 
     prefix = args.csv.rsplit(".", 1)[0]
-    f1 = overview_figure(t, ppg, peaks, ibi, t_ibi, valid)
+    f1 = overview_figure(t, ppg, peaks, ibi, t_ibi, valid, result["fs"])
     f1.savefig(f"{prefix}_overview.png", dpi=150)
     save_snapshots(t, ppg, peaks, args.window, prefix)
     print(f"Saved {prefix}_overview.png and {prefix}_zoom_*.png")
 
+    if args.no_show:
+        plt.close(f1)
     if not args.no_show:
         f2 = zoom_figure(t, ppg, peaks, args.window)
         plt.show()

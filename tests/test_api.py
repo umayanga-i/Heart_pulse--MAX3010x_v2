@@ -116,3 +116,80 @@ def test_esp_rate_limit(client):
     for _ in range(5):
         assert client.post('/api/esp/upload',headers={'X-API-Key':'bad'}).status_code == 401
     assert client.post('/api/esp/upload',headers={'X-API-Key':'test-device-key'}).status_code == 429
+
+
+def test_partial_analysis_failure_keeps_previous(client, csv_factory, monkeypatch):
+    login(client)
+    path=csv_factory()
+    rid=upload(client,path).json()['id']
+    prior=client.get(f'/api/recordings/{rid}').json()
+    png=client.get(f'/api/recordings/{rid}/download?type=analysis_overview').content
+    import app.storage as module
+    def fail(*args,**kwargs): raise ValueError('Synthetic plot failure')
+    monkeypatch.setattr(module,'save_snapshots',fail)
+    assert client.post(f'/api/recordings/{rid}/reanalyze',json={'start':5,'end':20}).status_code==400
+    assert client.get(f'/api/recordings/{rid}').json()==prior
+    assert client.get(f'/api/recordings/{rid}/download?type=analysis_overview').content==png
+    assert client.get(f'/api/recordings/{rid}/download?type=original').content==path.read_bytes()
+
+
+def test_chunked_oversize(client):
+    def chunks():
+        for _ in range(11): yield b'x'*(1024*1024)
+    response=client.post('/api/esp/upload',content=chunks(),headers={'X-API-Key':'test-device-key'})
+    assert response.status_code==413
+
+
+def test_zoom_exact_and_bounded(client,csv_factory):
+    login(client)
+    rid=upload(client,csv_factory()).json()['id']
+    data=client.get(f'/api/recordings/{rid}/signal?start=10&window=10').json()
+    assert data['t'][0]==10
+    assert len(data['t'])==2000
+    assert all(10<=v<20 for v in data['peak_t'])
+    assert client.get(f'/api/recordings/{rid}/signal?window=-1').status_code==400
+
+
+def test_bad_session_and_cross_origin(client):
+    client.cookies.set('pleth_session','malformed.notasignature')
+    assert client.get('/api/recordings').status_code==401
+    assert client.post('/api/login',json={'password':'test-password'},headers={'X-Requested-With':'Pleth','Origin':'https://evil.example'}).status_code==403
+
+
+def test_analysis_serialized_and_queue_bounded(client,csv_factory,monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    login(client)
+    path=csv_factory()
+    storage=client.app.state.storage
+    original=storage.prepare
+    release=threading.Event()
+    started=threading.Event()
+    mutex=threading.Lock()
+    counts={'active':0,'maximum':0}
+    def prepare(*args,**kwargs):
+        with mutex:
+            counts['active']+=1
+            counts['maximum']=max(counts['maximum'],counts['active'])
+        started.set()
+        assert release.wait(10)
+        try:return original(*args,**kwargs)
+        finally:
+            with mutex:counts['active']-=1
+    monkeypatch.setattr(storage,'prepare',prepare)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first=pool.submit(upload,client,path)
+        assert started.wait(10)
+        second=pool.submit(upload,client,path)
+        third=pool.submit(upload,client,path)
+        # One queued request and one rejection must complete before analysis is released.
+        import time
+        deadline=time.monotonic()+10
+        while not (second.done() or third.done()) and time.monotonic()<deadline:time.sleep(.01)
+        rejected=second if second.done() else third
+        try:assert rejected.result(timeout=1).status_code==503
+        finally:release.set()
+        assert first.result(timeout=30).status_code==201
+        other=third if rejected is second else second
+        assert other.result(timeout=30).status_code==201
+    assert counts['maximum']==1

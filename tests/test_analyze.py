@@ -73,3 +73,17 @@ def test_validation(tmp_path, csv_factory):
         analyze_file(path)
     with pytest.raises(ValueError):
         analyze_file(csv_factory(), start=100)
+
+
+def test_research_math_matches_preserved_original(csv_factory):
+    """Regression against the supplied research process, not a second implementation."""
+    import runpy
+    from pathlib import Path
+    import pandas as pd
+    original=runpy.run_path(str(Path(__file__).resolve().parents[1]/'docs/design/analyze.original.py'))
+    path=csv_factory()
+    ir=pd.read_csv(path)['ir'].to_numpy()
+    expected=original['process'](ir)
+    actual=analyze_file(path,fs=200)
+    for key,value in zip(('ppg','peaks','ibi','t_ibi','valid_ibi'),expected):
+        np.testing.assert_allclose(actual[key],value,rtol=1e-12,atol=1e-12)

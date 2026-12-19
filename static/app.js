@@ -1,0 +1,248 @@
+'use strict';
+const $ = id=>document.getElementById(id);
+const state={rows:[],selected:null,detail:null,version:0,fetch:null,zoomFetch:null,zoomVersion:0,loggedIn:false,uploading:false,listFetch:null};
+const make=(tag,text,className)=>{const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(className)el.className=className;return el;};
+const fmt=(v,d=1)=>v===null||v===undefined?'n/a':Number(v).toFixed(d);
+const date=value=>new Date(value).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'});
+function message(text,isError=false){$('message').textContent=text;$('message').hidden=!text;$('message').className=isError?'error':'';}
+function showLogin(){
+  stopPlayback();
+  hideSavedToast();
+  state.loggedIn=false;state.rows=[];state.selected=null;state.detail=null;state.version++;state.fetch?.abort();state.zoomFetch?.abort();
+  $('sidebar').inert=true;$('viewer').hidden=true;$('empty').hidden=false;$('loading').hidden=true;$('logout').hidden=true;
+  for(const id of ['overview','zoom'])if($(id).data)Plotly.purge(id);
+  for(const id of ['recording-title','uploaded','chips','metrics','warnings'])$(id).replaceChildren();
+  $('recordings').replaceChildren();$('count').textContent='0';$('details-form').reset();$('rename-input').hidden=true;
+  for(const el of document.querySelectorAll('.upload-trigger'))el.disabled=true;
+  if(!$('login-dialog').open)$('login-dialog').showModal();
+}
+async function api(path,options={}){
+  const headers={'X-Requested-With':'Pleth',...(options.headers||{})};
+  if(options.body && !(options.body instanceof FormData))headers['Content-Type']='application/json';
+  const response=await fetch(path,{...options,headers,credentials:'same-origin'});
+  if(response.status===401 && path!='/api/login')showLogin();
+  if(!response.ok){let detail;try{detail=(await response.json()).detail;}catch{detail='The server could not complete the request.';}throw new Error(typeof detail==='string'?detail:'Please check your input.');}
+  return response.status===204?null:response.json();
+}
+function authenticated(){state.loggedIn=true;$('sidebar').inert=matchMedia('(max-width:760px)').matches;$('logout').hidden=false;for(const el of document.querySelectorAll('.upload-trigger'))el.disabled=false;if($('login-dialog').open)$('login-dialog').close();}
+function download(id,type){return `/api/recordings/${id}/download?type=${type}`;}
+function renderList(){
+  // Polling cannot close an open item menu or replace a field being edited.
+  if($('recordings').querySelector('details[open]'))return;
+  const search=$('search').value.toLowerCase();
+  const rows=state.rows.filter(r=>(r.name+' '+(r.subject_name||'')).toLowerCase().includes(search));
+  $('count').textContent=String(state.rows.length);
+  const items=rows.map(row=>{
+    const item=make('div',undefined,'record-item'+(row.id===state.selected?' selected':''));
+    const select=make('button',undefined,'record-select');select.setAttribute('aria-pressed',String(row.id===state.selected));
+    select.append(make('strong',row.name),make('small',date(row.created_at)));
+    select.addEventListener('click',()=>selectRecording(row.id));
+    const menu=make('details',undefined,'item-menu'),summary=make('summary','⋮');summary.setAttribute('aria-label','Actions for '+row.name);
+    const content=make('div',undefined,'menu-content');
+    const action=(label,handler,danger=false)=>{const button=make('button',label,danger?'danger':'');button.addEventListener('click',async()=>{menu.open=false;try{await handler();}catch(error){message(error.message,true);}});content.append(button);};
+    action('Rename',async()=>{await selectRecording(row.id);if(state.selected===row.id)startRename();});
+    action('Edit details',async()=>{await selectRecording(row.id);if(state.selected===row.id){setDetailsCollapsed(false);$('details-form').elements.subject_name.focus();}});
+    for(const [label,type] of [['Download CSV','original'],['Download overview PNG','analysis_overview']]){const link=make('a',label);link.href=download(row.id,type);link.download='';content.append(link);}
+    action('Delete recording',()=>deleteRecording(row),true);menu.append(summary,content);
+    const meta=make('div',undefined,'record-meta');meta.append(make('span',row.source==='esp'?'ESP':'Web','badge'),make('span',PlethCharts.time(row.duration)),make('span',`${fmt(row.mean_hr,0)} bpm`,'badge hr-badge'));
+    item.append(select,menu,meta);return item;
+  });
+  if(!items.length)items.push(make('p',search?'No matching recordings.':'No recordings yet.','muted'));
+  $('recordings').replaceChildren(...items);
+}
+async function refreshList(){
+  if(!state.loggedIn || state.listFetch)return;
+  state.listFetch=api('/api/recordings');
+  try{const rows=await state.listFetch;if(!state.loggedIn)return;state.rows=rows;renderList();if(state.selected&&!state.rows.some(r=>r.id===state.selected)){stopPlayback();state.selected=null;state.detail=null;state.version++;$('viewer').hidden=true;$('empty').hidden=false;}}
+  catch(error){if(state.loggedIn)message('Could not refresh recordings. '+error.message,true);}
+  finally{state.listFetch=null;}
+}
+function closeDrawer(){document.body.classList.remove('drawer-open');$('backdrop').hidden=true;$('drawer-open').setAttribute('aria-expanded','false');if(matchMedia('(max-width:760px)').matches)$('sidebar').inert=true;}
+async function selectRecording(id){
+  stopPlayback();
+  const version=++state.version;state.fetch?.abort();state.zoomFetch?.abort();state.zoomVersion++;
+  const controller=new AbortController();state.fetch=controller;state.selected=id;state.detail=null;
+  $('viewer').hidden=true;$('loading').hidden=false;$('empty').hidden=true;$('rename-input').hidden=true;$('recording-title').hidden=false;message('');renderList();closeDrawer();
+  try{
+    const detail=await api('/api/recordings/'+id,{signal:controller.signal});
+    if(version!==state.version||state.selected!==id)return;
+    state.detail=detail;$('recording-title').textContent=detail.name;$('source').textContent=detail.source==='esp'?'ESP':'Web';$('uploaded').textContent='Uploaded '+date(detail.created_at);
+    for(const key of ['subject_name','age','gender','notes'])$('details-form').elements[key].value=detail[key]??'';
+    $('details-status').textContent='';$('details-status').classList.remove('error');setDetailsCollapsed(false);hideSavedToast();$('range-status').textContent='';
+    for(const [control,type] of [['download-overview','analysis_overview'],['download-zooms','analysis_zoom_zip'],['download-csv','original']])$(control).href=download(id,type);
+    $('viewer').hidden=false;await renderAnalysis(detail,version);
+  }catch(error){if(error.name!=='AbortError'&&version===state.version){message(error.message,true);$('empty').hidden=false;}}
+  finally{if(version===state.version)$('loading').hidden=true;}
+}
+async function renderAnalysis(detail,version){
+  if(version!==state.version)return;
+  stopPlayback();
+  const a=detail.analysis,s=a.summary;
+  $('chips').replaceChildren(...[`${fmt(a.fs)} Hz · ${{forced:'forced',measured:'measured',host_time:'host-time',nominal:'nominal',default:'default'}[a.fs_source]}`,PlethCharts.time(a.duration)+' duration',a.total_samples.toLocaleString()+' samples'].map(t=>make('span',t,'chip')));
+  $('metrics').replaceChildren(...[['Mean HR',fmt(s.mean_hr_bpm),'bpm',''],['SDNN',fmt(s.sdnn_ms),'ms',''],['RMSSD',fmt(s.rmssd_ms),'ms',''],['Beats used / rejected',`${s.beats_used} / ${s.beats_rejected}`,'',`${s.beats} detected`]].map(([label,value,unit,note])=>{const card=make('div',undefined,'metric'),number=make('div',value,'metric-value');number.append(make('small',unit));card.append(make('div',label,'metric-label'),number);if(note)card.append(make('div',note,'metric-note'));return card;}));
+  $('warnings').replaceChildren(...a.warnings.map(w=>make('p',w)));$('warnings').hidden=!a.warnings.length;
+  $('range-form').elements.start.value=detail.analysis_start??'';$('range-form').elements.end.value=detail.analysis_end??'';
+  $('window').value=Math.min(6,a.analysis_end-a.analysis_start);$('zoom-start').min=a.analysis_start;$('zoom-start').value=a.analysis_start;
+  await PlethCharts.overview(a,detail.id+':'+a.analysis_start+':'+a.analysis_end);
+  if(version===state.version)await updateZoom();
+}
+let zoomTimer, playbackFrame, playbackFetch, playbackRun=0, playing=false;
+function stopPlayback(){
+  playing=false;playbackRun++;cancelAnimationFrame(playbackFrame);playbackFetch?.abort();
+  $('zoom-play').textContent='▶ Play';
+  $('zoom-play').setAttribute('aria-label','Play pulse plot');
+  $('zoom-play').setAttribute('aria-pressed','false');
+}
+async function togglePlayback(){
+  if(playing){stopPlayback();return;}
+  if(!state.detail)return;
+  clearTimeout(zoomTimer);state.zoomFetch?.abort();state.zoomVersion++;
+  const run=++playbackRun,id=state.selected,a=state.detail.analysis;
+  const active=()=>playing&&run===playbackRun;
+  const span=a.analysis_end-a.analysis_start;
+  const windowSize=Math.min(span,Math.max(.1,Number($('window').value)||6));
+  const lastStart=a.analysis_end-windowSize;
+  let position=Math.max(a.analysis_start,Math.min(lastStart,Number($('zoom-start').value)));
+  if(position>=lastStart)position=a.analysis_start;
+  $('window').value=windowSize;$('zoom-start').max=lastStart;
+  playing=true;
+  $('zoom-play').textContent='Ⅱ Pause';
+  $('zoom-play').setAttribute('aria-label','Pause pulse plot');
+  $('zoom-play').setAttribute('aria-pressed','true');
+  let bufferEnd=position,ready=null,prefetching=false,lastFrame;
+  // Fetch ahead in bounded chunks; frames only move the local chart's time axis.
+  async function buffer(start){
+    const end=Math.min(a.analysis_end,start+windowSize+30);
+    playbackFetch=new AbortController();
+    const data=await api(`/api/recordings/${id}/signal?start=${start}&window=${end-start}`,{signal:playbackFetch.signal});
+    return {data,end};
+  }
+  function showPosition(){
+    $('zoom-start').value=position;
+    $('zoom-label').textContent=PlethCharts.time(position)+' – '+PlethCharts.time(position+windowSize);
+  }
+  function fail(error){
+    if(active()){stopPlayback();if(error.name!=='AbortError')message('Pulse playback could not load. '+error.message,true);}
+  }
+  async function advance(now){
+    if(!active())return;
+    try{
+      if(ready){
+        const next=ready;ready=null;
+        await PlethCharts.bufferZoom(next.data);
+        if(!active())return;
+        bufferEnd=next.end;
+      }
+      // Use elapsed time so playback speed is independent of rendering speed.
+      const elapsed=lastFrame===undefined?0:(now-lastFrame)/1000;
+      lastFrame=now;
+      position=Math.min(lastStart,bufferEnd-windowSize,position+elapsed);
+      showPosition();
+      await PlethCharts.moveZoom(position,position+windowSize);
+      if(!active())return;
+      if(position>=lastStart){stopPlayback();return;}
+      if(!prefetching&&!ready&&bufferEnd<a.analysis_end&&bufferEnd-position-windowSize<10){
+        prefetching=true;
+        buffer(position).then(next=>{if(active())ready=next;}).catch(fail).finally(()=>{prefetching=false;});
+      }
+      playbackFrame=requestAnimationFrame(advance);
+    }catch(error){fail(error);}
+  }
+  try{
+    const first=await buffer(position);
+    if(!active())return;
+    bufferEnd=first.end;
+    await PlethCharts.zoom(first.data,position,position+windowSize,id+':play:'+run);
+    if(!active())return;
+    await PlethCharts.lockZoomScale();
+    if(!active())return;
+    showPosition();playbackFrame=requestAnimationFrame(advance);
+  }catch(error){fail(error);}
+}
+async function updateZoom(){
+  if(!state.detail)return;
+  const id=state.selected,version=state.version,zv=++state.zoomVersion,a=state.detail.analysis;
+  state.zoomFetch?.abort();const controller=new AbortController();state.zoomFetch=controller;
+  const span=a.analysis_end-a.analysis_start;
+  let windowSize=Number($('window').value);if(!Number.isFinite(windowSize)||windowSize<=0)windowSize=6;
+  windowSize=Math.min(Math.max(.1,windowSize),span);$('window').value=windowSize;
+  const start=Math.min(Math.max(Number($('zoom-start').value),a.analysis_start),a.analysis_end-windowSize);
+  $('zoom-start').max=Math.max(a.analysis_start,a.analysis_end-windowSize);$('zoom-start').value=start;
+  $('zoom-label').textContent=PlethCharts.time(start)+' – '+PlethCharts.time(start+windowSize);
+  try{const data=await api(`/api/recordings/${id}/signal?start=${start}&window=${windowSize}`,{signal:controller.signal});if(version===state.version&&zv===state.zoomVersion)await PlethCharts.zoom(data,start,start+windowSize,id+':'+zv);}
+  catch(error){if(error.name!=='AbortError'&&version===state.version){stopPlayback();message('Zoom could not load. '+error.message,true);}}
+}
+function startRename(){if(!state.detail)return;$('recording-title').hidden=true;$('rename-input').hidden=false;$('rename-input').value=state.detail.name;$('rename-input').focus();$('rename-input').select();}
+let renaming=false;
+async function finishRename(cancel=false){
+  if(renaming||$('rename-input').hidden)return;
+  const id=state.selected,version=state.version,value=$('rename-input').value.trim();
+  if(cancel){$('rename-input').hidden=true;$('recording-title').hidden=false;return;}
+  if(!value){message('Recording name cannot be empty.',true);return;}
+  renaming=true;
+  try{await api('/api/recordings/'+id,{method:'PATCH',body:JSON.stringify({name:value})});if(version===state.version){state.detail.name=value;$('recording-title').textContent=value;$('rename-input').hidden=true;$('recording-title').hidden=false;}await refreshList();}
+  catch(error){message(error.message,true);}finally{renaming=false;}
+}
+async function deleteRecording(row){
+  if(!confirm(`Delete “${row.name}”? This permanently removes its CSV, details and analysis files.`))return;
+  await api('/api/recordings/'+row.id,{method:'DELETE'});
+  if(state.selected===row.id){stopPlayback();state.fetch?.abort();state.zoomFetch?.abort();state.selected=null;state.detail=null;state.version++;$('viewer').hidden=true;$('empty').hidden=false;$('loading').hidden=true;}
+  await refreshList();message('Recording deleted.');
+}
+function upload(file){
+  if(!file||state.uploading||!state.loggedIn)return;
+  $('upload-error').hidden=true;
+  if(!file.name.toLowerCase().endsWith('.csv')||file.size>10*1024*1024){$('upload-error').textContent='Choose a CSV file up to 10 MB.';$('upload-error').hidden=false;return;}
+  state.uploading=true;$('upload-state').hidden=false;$('upload-progress').value=0;$('upload-label').textContent='Uploading…';
+  for(const el of document.querySelectorAll('.upload-trigger'))el.disabled=true;
+  const xhr=new XMLHttpRequest();xhr.open('POST','/api/recordings');xhr.setRequestHeader('X-Requested-With','Pleth');xhr.timeout=300000;
+  xhr.upload.onprogress=event=>{if(event.lengthComputable){$('upload-progress').value=event.loaded/event.total*100;$('upload-label').textContent=`Uploading ${Math.round(event.loaded/event.total*100)}%`;}};
+  xhr.upload.onload=()=>{$('upload-progress').removeAttribute('value');$('upload-label').textContent='Processing signal and generating PNGs…';};
+  const finish=()=>{state.uploading=false;$('upload-state').hidden=true;$('file').value='';for(const el of document.querySelectorAll('.upload-trigger'))el.disabled=!state.loggedIn;};
+  const fail=text=>{$('upload-error').textContent=text+' You can select the file to retry.';$('upload-error').hidden=false;};
+  xhr.onload=async()=>{finish();if(xhr.status===401){showLogin();return;}let data;try{data=JSON.parse(xhr.responseText);}catch{data={detail:'Unexpected server response.'};}if(xhr.status>=200&&xhr.status<300){await refreshList();await selectRecording(data.id);}else fail(typeof data.detail==='string'?data.detail:'Upload failed.');};
+  xhr.onerror=()=>{finish();fail('Connection lost. Refresh the list before retrying to avoid a duplicate upload.');};xhr.ontimeout=()=>{finish();fail('Processing took too long. Refresh the list before retrying.');};
+  const form=new FormData();form.append('file',file);xhr.send(form);
+}
+$('login-dialog').addEventListener('cancel',event=>event.preventDefault());
+$('login-form').addEventListener('submit',async event=>{event.preventDefault();const button=event.submitter;button.disabled=true;$('login-error').hidden=true;try{await api('/api/login',{method:'POST',body:JSON.stringify({password:$('password').value})});$('password').value='';authenticated();await refreshList();if(state.rows.length)await selectRecording(state.rows[0].id);}catch(error){$('login-error').textContent=error.message;$('login-error').hidden=false;}finally{button.disabled=false;}});
+$('logout').addEventListener('click',async()=>{try{await api('/api/logout',{method:'POST'});showLogin();}catch(error){message(error.message,true);}});
+let savedToastTimer;
+function hideSavedToast(){clearTimeout(savedToastTimer);$('saved-toast').hidden=true;}
+function showSavedToast(){hideSavedToast();$('saved-toast').hidden=false;savedToastTimer=setTimeout(hideSavedToast,3000);}
+function setDetailsCollapsed(collapsed){
+  if(collapsed&&$('details-form').contains(document.activeElement))$('details-toggle').focus();
+  $('details-form').hidden=collapsed;
+  $('details-card').classList.toggle('collapsed',collapsed);
+  $('details-toggle').setAttribute('aria-expanded',String(!collapsed));
+  $('details-toggle').textContent=collapsed?'Edit details':'Minimize';
+}
+$('details-toggle').addEventListener('click',()=>setDetailsCollapsed(!$('details-form').hidden));
+$('details-form').addEventListener('input',()=>{$('details-status').classList.remove('error');$('details-status').textContent='Unsaved changes';});
+$('details-form').addEventListener('submit',async event=>{event.preventDefault();const id=state.selected,version=state.version,form=event.currentTarget,button=event.submitter;const values=Object.fromEntries(new FormData(form));values.age=values.age===''?null:Number(values.age);button.disabled=true;try{await api('/api/recordings/'+id,{method:'PATCH',body:JSON.stringify(values)});if(version===state.version){Object.assign(state.detail,values);$('details-status').classList.remove('error');$('details-status').textContent='Details saved';setDetailsCollapsed(true);showSavedToast();}await refreshList();}catch(error){if(version===state.version){$('details-status').textContent=error.message;$('details-status').classList.add('error');}}finally{button.disabled=false;}});
+async function applyRange(full=false){
+  stopPlayback();
+  const id=state.selected,version=state.version;if(!id)return;
+  const form=$('range-form'),values={start:full||form.elements.start.value===''?null:Number(form.elements.start.value),end:full||form.elements.end.value===''?null:Number(form.elements.end.value)};
+  for(const b of form.querySelectorAll('button'))b.disabled=true;$('range-status').textContent='Analyzing…';
+  try{const detail=await api(`/api/recordings/${id}/reanalyze`,{method:'POST',body:JSON.stringify(values)});if(version===state.version){state.detail={...state.detail,analysis:detail.analysis,analysis_start:detail.analysis_start,analysis_end:detail.analysis_end};await renderAnalysis(state.detail,version);$('range-status').textContent='Analysis updated.';}await refreshList();}
+  catch(error){if(version===state.version)$('range-status').textContent=error.message+' Previous analysis is still shown.';}
+  finally{for(const b of form.querySelectorAll('button'))b.disabled=false;}
+}
+$('range-form').addEventListener('submit',event=>{event.preventDefault();applyRange();});$('range-reset').addEventListener('click',()=>applyRange(true));
+$('recording-title').addEventListener('click',startRename);$('rename-input').addEventListener('blur',()=>finishRename());$('rename-input').addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();finishRename();}if(event.key==='Escape')finishRename(true);});
+$('search').addEventListener('input',renderList);
+for(const el of document.querySelectorAll('.upload-trigger'))el.addEventListener('click',()=>$('file').click());$('file').addEventListener('change',()=>upload($('file').files[0]));
+for(const name of ['dragover','dragleave','drop'])$('dropzone').addEventListener(name,event=>{event.preventDefault();$('dropzone').classList.toggle('dragover',name==='dragover');if(name==='drop')upload(event.dataTransfer.files[0]);});
+$('zoom-play').addEventListener('click',togglePlayback);
+$('window').addEventListener('change',()=>{stopPlayback();updateZoom();});$('zoom-start').addEventListener('input',()=>{stopPlayback();clearTimeout(zoomTimer);zoomTimer=setTimeout(updateZoom,100);});
+for(const [id,direction] of [['zoom-back',-1],['zoom-next',1]])$(id).addEventListener('click',()=>{stopPlayback();$('zoom-start').value=Number($('zoom-start').value)+direction*Number($('window').value);updateZoom();});
+$('drawer-open').addEventListener('click',()=>{$('sidebar').inert=false;document.body.classList.add('drawer-open');$('backdrop').hidden=false;$('drawer-open').setAttribute('aria-expanded','true');$('drawer-close').focus();});
+$('drawer-close').addEventListener('click',()=>{closeDrawer();$('drawer-open').focus();});$('backdrop').addEventListener('click',closeDrawer);
+document.addEventListener('keydown',event=>{if(event.key==='Escape'&&document.body.classList.contains('drawer-open')){closeDrawer();$('drawer-open').focus();}if(event.key==='Tab'&&document.body.classList.contains('drawer-open')){const focusable=[...$('sidebar').querySelectorAll('button:not([disabled]),input:not([hidden]),summary,a')].filter(el=>el.offsetParent!==null);const first=focusable[0],last=focusable.at(-1);if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus();}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus();}}});
+matchMedia('(max-width:760px)').addEventListener('change',()=>{closeDrawer();$('sidebar').inert=!state.loggedIn||matchMedia('(max-width:760px)').matches;});
+function theme(value){document.documentElement.dataset.theme=value;$('theme').textContent=value==='dark'?'Light mode':'Dark mode';try{localStorage.setItem('pleth-theme',value);}catch{}}
+let initialTheme;try{initialTheme=localStorage.getItem('pleth-theme');}catch{}theme(initialTheme||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light'));
+$('theme').addEventListener('click',async()=>{stopPlayback();theme(document.documentElement.dataset.theme==='dark'?'light':'dark');if(state.detail){await PlethCharts.overview(state.detail.analysis,state.selected);await updateZoom();}});
+setInterval(refreshList,10000);
+(async()=>{try{state.rows=await api('/api/recordings');authenticated();renderList();if(state.rows.length)await selectRecording(state.rows[0].id);}catch{showLogin();}})();
