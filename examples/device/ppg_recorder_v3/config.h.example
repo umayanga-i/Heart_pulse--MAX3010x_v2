@@ -2,7 +2,7 @@
 // ================== EDIT THESE ==================
 #define WIFI_SSID       "your-wifi-name"
 #define WIFI_PASS       "your-wifi-password"
-#define SERVER_URL      "http://192.168.1.50:5000/upload"   // use https:// in real deployments
+#define SERVER_URL      "https://pulse-view.centralindia.cloudapp.azure.com/api/esp/upload"
 #define API_KEY         "change-me"
 #define UPLOAD_ENABLED  1          // 0 = only save to SD card
 #define KEEP_AFTER_UPLOAD 1        // 1 = move uploaded files to /sent (SD backup), 0 = delete

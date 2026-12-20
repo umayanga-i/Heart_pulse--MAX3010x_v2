@@ -10,7 +10,13 @@
 <body>
 <header class="topbar">
   <div class="brand"><button id="drawer-open" class="mobile" aria-label="Open recordings" aria-expanded="false" aria-controls="sidebar">☰</button><span class="brandmark" aria-hidden="true">∿</span><strong>Pulse View</strong><span class="tagline">PPG recording viewer</span></div>
-  <div class="actions"><button id="theme" aria-label="Switch color theme">Dark mode</button><button id="logout" hidden>Sign out</button></div>
+  <div class="actions"><details id="settings-menu" class="settings-panel">
+    <summary>Settings</summary>
+    <div class="settings-content">
+      <label class="settings-option"><input id="hide-warnings" type="checkbox">Hide analysis warnings</label>
+      <p class="muted">Hide filter and signal-quality notices in this browser. Upload and connection errors remain visible.</p>
+    </div>
+  </details><button id="theme" aria-label="Switch color theme">Dark mode</button><button id="logout" hidden>Sign out</button></div>
 </header>
 <div id="backdrop" hidden></div>
 <div class="shell">
@@ -32,18 +38,32 @@
   <section id="empty" class="center-state"><div class="empty-wave" aria-hidden="true">∿</div><h1>A closer look at every beat.</h1><p>Upload a PPG recording to explore its waveform,<br>heart rate and beat-to-beat intervals.</p><button class="primary upload-trigger" disabled>Upload your first CSV</button><small>MAX30102 · private recording library</small></section>
   <article id="viewer" hidden>
     <div class="record-header"><div><div class="eyebrow">RECORDING ANALYSIS</div><div class="title-row"><h1><button id="recording-title" title="Click to rename"></button></h1><input id="rename-input" maxlength="160" aria-label="Recording name" hidden><span id="source" class="badge"></span></div><p id="uploaded" class="muted"></p></div><div class="chips" id="chips"></div></div>
-    <section id="details-card" class="card" aria-labelledby="details-heading"><div class="card-heading"><h2 id="details-heading">Subject details</h2><button id="details-toggle" type="button" aria-expanded="true" aria-controls="details-form">Minimize</button></div>
-      <form id="details-form"><div class="details-grid"><label>Subject name<input name="subject_name" maxlength="160" autocomplete="off"></label><label>Age<input name="age" type="number" min="0" max="120" step="1"></label><label>Height (cm)<input name="height_cm" type="number" min="0.1" max="300" step="0.1"></label><label>Weight (kg)<input name="weight_kg" type="number" min="0.1" max="1000" step="0.1"></label><label>Gender<select name="gender"><option value="unspecified">Not specified</option><option value="male">Male</option><option value="female">Female</option><option value="other">Other</option></select></label><label class="notes">Notes<textarea name="notes" rows="2" maxlength="5000"></textarea></label></div><div class="form-footer"><span id="details-status" class="muted" role="status"></span><button type="submit" class="primary">Save details</button><button type="submit" value="export">Save &amp; export all data</button></div></form>
-    </section>
-    <div id="metrics" class="metrics"></div><p class="prv">PRV from PPG, not ECG-HRV</p>
+    <div id="metrics" class="metrics"></div><p id="prv-note" class="prv">PRV from PPG, not ECG-HRV</p>
     <div id="warnings" class="warning" role="status" hidden></div>
+    <section class="card version-panel" aria-labelledby="version-heading">
+      <div><h2 id="version-heading">Analysis version</h2><p id="version-description" class="muted"></p></div>
+      <div class="version-buttons" role="group" aria-label="Analysis version">
+        <button type="button" data-analysis-version="v1" aria-pressed="false">V1</button>
+        <button type="button" data-analysis-version="v2" aria-pressed="false">V2</button>
+        <button type="button" data-analysis-version="v3" aria-pressed="true">V3</button>
+      </div><p id="version-status" role="status" class="muted"></p>
+    </section>
     <section class="card chart-card"><div class="card-heading"><h2>Pulse plot</h2><label class="inline">Window <input id="window" type="number" value="15" min="0.1" step="0.1"> seconds</label></div><div id="zoom" role="img" aria-label="Selected waveform window with detected beats"></div><div class="zoom-controls"><button id="zoom-play" type="button" aria-label="Play pulse plot" aria-pressed="false">▶ Play</button><button id="zoom-back" aria-label="Previous zoom window">Previous</button><label class="sr-only" for="zoom-start">Window start in seconds</label><input id="zoom-start" type="range" min="0" max="1" value="0" step="any"><button id="zoom-next" aria-label="Next zoom window">Next</button><output id="zoom-label"></output></div></section>
-    <section class="card chart-card"><div class="card-heading"><h2>Signal overview</h2><span class="muted">0.5–5 Hz · zero-phase filtered</span></div><div id="overview" role="img" aria-label="Linked PPG waveform, heart rate and IBI charts"></div><p class="chart-note">Drag to zoom · double-click to reset · hover for values. Long recordings are reduced for display only.</p></section>
+    <section class="card chart-card"><div class="card-heading"><h2>Signal overview</h2><span id="filter-description" class="muted">0.5–5 Hz · zero-phase filtered</span></div><div id="overview" role="img" aria-label="Linked PPG waveform, heart rate and IBI charts"></div><p class="chart-note">Drag to zoom · double-click to reset · hover for values. Long recordings are reduced for display only.</p></section>
+    <details id="spo2-panel" class="card">
+      <summary><span id="spo2-heading">Estimated SpO₂</span><span class="muted">Uncalibrated · red / IR</span></summary>
+      <p id="spo2-status" class="muted" role="status"></p>
+      <div id="spo2-metrics" class="spo2-metrics"></div>
+      <div id="spo2-chart" role="img" aria-label="Ratio of ratios and estimated SpO2 from linear and quadratic formulas" hidden></div>
+    </details>
     <section class="card"><div class="card-heading"><h2>Analysis range</h2><span class="muted">Original recording clock</span></div><form id="range-form" class="range-form"><label>From (s)<input name="start" type="number" min="0" step="any" placeholder="Beginning"></label><label>To (s)<input name="end" type="number" min="0" step="any" placeholder="End"></label><button class="primary" type="submit">Apply range</button><button id="range-reset" type="button">Full recording</button></form><p id="range-status" role="status" class="muted"></p></section>
     <div class="downloads"><a id="download-all" class="button" download>Export all data (ZIP)</a><a id="download-overview" class="button" download>Overview PNG</a><a id="download-zooms" class="button" download>Zoom PNGs (ZIP)</a><a id="download-csv" class="button" download>Original CSV</a></div>
   </article>
 </main>
 </div>
+    <dialog id="details-dialog" aria-labelledby="details-heading"><div class="card-heading"><h2 id="details-heading">Subject details</h2><button id="details-close" type="button" aria-label="Close subject details">Close ×</button></div>
+      <form id="details-form"><div class="details-grid"><label>Subject name<input name="subject_name" maxlength="160" autocomplete="off"></label><label>Age<input name="age" type="number" min="0" max="120" step="1"></label><label>Height (cm)<input name="height_cm" type="number" min="0.1" max="300" step="0.1"></label><label>Weight (kg)<input name="weight_kg" type="number" min="0.1" max="1000" step="0.1"></label><label>Gender<select name="gender"><option value="unspecified">Not specified</option><option value="male">Male</option><option value="female">Female</option><option value="other">Other</option></select></label><label class="notes">Notes<textarea name="notes" rows="2" maxlength="5000"></textarea></label></div><div class="form-footer"><span id="details-status" class="muted" role="status"></span><button type="submit" class="primary">Save details</button><button type="submit" value="export">Save &amp; export all data</button></div></form>
+    </dialog>
 <div id="saved-toast" class="saved-toast" role="status" hidden>Subject details saved</div>
 <dialog id="login-dialog" aria-labelledby="login-heading"><form id="login-form"><div class="brandmark" aria-hidden="true">∿</div><h1 id="login-heading">Welcome to Pulse View</h1><p class="muted">Sign in to your private recording library.</p><label>Password<input id="password" type="password" autocomplete="current-password" required autofocus></label><p id="login-error" class="error" role="alert" hidden></p><button type="submit" class="primary">Sign in</button></form></dialog>
 </body></html>

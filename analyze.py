@@ -1,11 +1,20 @@
 """
-PPG analysis for MAX30102 raw logs.
+PPG analysis for MAX30102 raw logs  -  monitor-style display.
+
+The waveform you SEE is filtered and plotted like the multiparameter monitor
+(same as max_to_monitor.py):  one-directional (causal) band-pass, beats pointing up,
+scaled to the monitor's mean/SD (0..255 counts), 60 Hz, "whole recording" + "10-second zoom".
+The beat detection / IBI / HR numbers still come from a zero-phase (filtfilt) filter, because
+a causal filter shifts the waveform by a few tens of ms and would spoil beat timing.
 
 Usage:
-  python analyze.py subject01.csv                      # analyze + interactive viewer
+  python analyze.py subject01.csv                      # analyze + interactive viewer (monitor style)
   python analyze.py subject01.csv --window 15          # 15 s scroll window
   python analyze.py subject01.csv --start 30 --end 120 # only analyze 30 s - 120 s
   python analyze.py subject01.csv --no-show            # save PNGs only (no window)
+  python analyze.py subject01.csv --style analysis     # old look: zero-phase z-scored PPG
+  python analyze.py subject01.csv --mean 90 --sd 37    # monitor scaling (defaults = Spo2_1_pleth.csv)
+  python analyze.py subject01.csv --csv                # also write <name>_monitor_style.csv (time,sample_index,pleth_raw,valid)
 """
 import argparse
 import re
@@ -18,9 +27,18 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from matplotlib.ticker import FuncFormatter, MultipleLocator
-from scipy.signal import butter, filtfilt, find_peaks
+from scipy.signal import butter, filtfilt, sosfilt, sosfilt_zi, find_peaks
+from scipy.interpolate import CubicSpline
 
 MAX_SAMPLES = 500_000  # bound processing memory on the 2 GB server
+
+# monitor-style display settings (same defaults as max_to_monitor.py)
+MON_FS = 60.0            # monitor output rate (Hz)
+MON_BAND = (0.5, 5.0)    # causal band-pass (Hz)
+MON_ORDER = 2
+MON_MEAN, MON_SD = 90.0, 37.0   # copied from Spo2_1_pleth.csv; NOT calibrated
+MON_EDGE = 2.0           # seconds at both ends hidden (filter start-up)
+FINGER_MIN, IR_SAT = 30000, 262143
 
 
 # ---------- time-axis helpers ----------
@@ -108,7 +126,7 @@ def load(path, start=None, end=None, fs=None):
     return t[mask], ir[mask]
 
 
-def analyze_file(csv_path, start=None, end=None, fs=None):
+def analyze_file(csv_path, start=None, end=None, fs=None, mean=MON_MEAN, sd=MON_SD):
     t, ir, fs, source, warnings = _read(csv_path, fs)
     duration, total = float(t[-1]+1/fs), len(t)
     for value in (start, end):
@@ -122,7 +140,7 @@ def analyze_file(csv_path, start=None, end=None, fs=None):
     t, ir = t[mask], ir[mask]
     if len(t) <= 15:
         raise ValueError("Selected range is too short for the filter; select more samples.")
-    if ir.max() >= 262143:
+    if ir.max() >= IR_SAT:
         warnings.append("IR saturated; lower LED brightness and check the signal.")
     if ir.mean() < 20000:
         warnings.append("Low IR: finger missing or LED too dim (low IR signal).")
@@ -136,28 +154,22 @@ def analyze_file(csv_path, start=None, end=None, fs=None):
     hr = 60000.0 / ibi
     smooth = pd.Series(np.where(valid, hr, np.nan)).rolling(10, center=True, min_periods=3).mean().to_numpy()
     hr_smooth = np.array([float(v) if np.isfinite(v) else None for v in smooth], dtype=object)
+    t_mon, pleth, pleth_valid = monitor_pleth(t, ir, fs, mean=mean, sd=sd)
     return dict(t=t, ppg=ppg, peaks=peaks, ibi=ibi, t_ibi=t_ibi, valid_ibi=valid,
                 hr=hr, hr_smooth=hr_smooth, summary=summary, warnings=warnings,
-                fs=fs, fs_source=source, duration=duration, total_samples=total)
+                fs=fs, fs_source=source, duration=duration, total_samples=total,
+                ir=ir, t_mon=t_mon, pleth=pleth, pleth_valid=pleth_valid)
 
 
 # ---------- processing ----------
-def _bandpass(ir, fs, lo, hi):
-    b, a = butter(2, [lo, hi], btype="band", fs=fs)
-    x = -filtfilt(b, a, ir)               # invert: more blood = less reflected light
-    std = np.std(x)
-    return (x - np.mean(x)) / std if std > 0 else np.zeros(len(ir))
-
-
 def process(ir, fs):
-    if np.ptp(ir) == 0:
-        ppg = np.zeros(len(ir))
-    else:
-        # Narrow band (0.5-5 Hz) only for beat detection: robust, no false peaks from the notch.
-        det = _bandpass(ir, fs, 0.5, 5.0)
-        # Wide band (0.4-16 Hz) for display/morphology: keeps dicrotic notch + diastolic peak.
-        ppg = _bandpass(ir, fs, 0.4, min(16.0, 0.45 * fs))
-    peaks, _ = find_peaks(det if np.ptp(ir) else ppg, distance=int(0.3 * fs), prominence=0.5)
+    """Zero-phase filter: symmetric pulses, exact beat timing (used for peaks / IBI / HR)."""
+    b, a = butter(2, [0.5, 5.0], btype="band", fs=fs)
+    ppg = np.zeros(len(ir)) if np.ptp(ir) == 0 else -filtfilt(b, a, ir)              # invert: more blood = less reflected light
+    std = np.std(ppg)
+    ppg = (ppg - np.mean(ppg)) / std if std > 0 else np.zeros(len(ir))
+
+    peaks, _ = find_peaks(ppg, distance=int(0.3 * fs), prominence=0.5)
     ibi = np.diff(peaks) / fs * 1000.0     # ms
     t_ibi = peaks[1:] / fs                 # time of the beat ending each interval
 
@@ -166,19 +178,28 @@ def process(ir, fs):
     return ppg, peaks, ibi, t_ibi, valid
 
 
-def average_beat(ppg, fs, n=300):
-    """Foot-to-foot aligned mean beat + second derivative (APG) for notch / diastolic peak."""
-    from scipy.signal import savgol_filter
-    feet, _ = find_peaks(-ppg, distance=int(0.4 * fs), prominence=0.5)
-    B = []
-    for f0, f1 in zip(feet[:-1], feet[1:]):
-        if not 0.4 < (f1 - f0) / fs < 1.1: continue
-        s = ppg[f0:f1 + 1]; s = (s - s.min()) / (s.max() - s.min())
-        B.append(np.interp(np.linspace(0, 1, n), np.linspace(0, 1, len(s)), s))
-    if len(B) < 5: return None
-    B = np.array(B); avg = B.mean(0)
-    return dict(x=np.linspace(0, 100, n), beats=B, mean=avg,
-                apg=savgol_filter(avg, 41, 3, deriv=2))
+def causal_bandpass(x, fs, lo, hi, order=2):
+    """One-directional band-pass (like a real monitor). Phase distortion makes the signal fall faster
+    after each peak (lower dicrotic shoulder), as on the monitor. State starts at x[0] -> no start-up jump."""
+    sos = butter(order, [lo, hi], btype="band", fs=fs, output="sos")
+    return sosfilt(sos, x, zi=sosfilt_zi(sos) * x[0])[0]
+
+
+def monitor_pleth(t, ir, fs, mean=MON_MEAN, sd=MON_SD, band=MON_BAND, order=MON_ORDER,
+                  out_fs=MON_FS, edge=MON_EDGE):
+    """Monitor-looking pleth: causal band-pass, inverted, 60 Hz, integer counts 0..255 (mean/SD copied from a
+    monitor file). Returns (t60, pleth, valid) - valid=0 where the finger is missing / saturated / at the edges."""
+    t60 = np.arange(t[0], t[-1], 1.0 / out_fs)
+    if len(t60) < 2 or np.ptp(ir) == 0:
+        return t60, np.full(len(t60), float(mean)), np.zeros(len(t60), dtype=int)
+    x = -causal_bandpass(ir, fs, band[0], band[1], order)
+    xs = CubicSpline(t, x)(t60)
+    z = (xs - xs.mean()) / xs.std()
+    pleth = np.clip(np.rint(mean + sd * z), 0, 255).astype(int)
+    idx = np.clip(np.searchsorted(t, t60), 0, len(ir) - 1)
+    valid = ((ir[idx] >= FINGER_MIN) & (ir[idx] < IR_SAT)
+             & (t60 >= t[0] + edge) & (t60 <= t[-1] - edge)).astype(int)
+    return t60, pleth, valid
 
 
 def summarize(ibi, valid, n_peaks):
@@ -191,18 +212,39 @@ def summarize(ibi, valid, n_peaks):
     return result
 
 
+# ---------- display "view": what the top/zoom panels draw ----------
+def make_view(result, style="monitor"):
+    """Return dict(t, y, pk_t, pk_y, ylabel). 'monitor' = causal monitor-style pleth, 'analysis' = zero-phase z-score.
+    Beat markers always come from the zero-phase detector; in monitor style each marker is snapped onto the nearest
+    local maximum of the (slightly delayed) causal trace so it sits on the visible peak."""
+    t, ppg, peaks = result["t"], result["ppg"], result["peaks"]
+    if style == "analysis":
+        return dict(t=t, y=ppg, pk_t=t[peaks], pk_y=ppg[peaks], ylabel="PPG (a.u.)")
+    tm, y = result["t_mon"], np.where(result["pleth_valid"] == 1, result["pleth"], np.nan).astype(float)
+    pk_t, pk_y = [], []
+    for p in t[peaks]:
+        m = (tm >= p - 0.10) & (tm <= p + 0.30)
+        near = np.argmin(np.abs(tm - p)) if len(tm) else 0
+        if m.any() and np.isfinite(y[near]) and np.isfinite(y[m]).any():   # skip beats in the hidden edge zone
+            j = np.flatnonzero(m)[np.nanargmax(y[m])]
+            pk_t.append(tm[j]); pk_y.append(y[j])
+    return dict(t=tm, y=y, pk_t=np.array(pk_t), pk_y=np.array(pk_y), ylabel="pleth (monitor counts)")
+
+
 # ---------- plotting ----------
-def overview_figure(t, ppg, peaks, ibi, t_ibi, valid, fs=200):
+def overview_figure(t, ppg, peaks, ibi, t_ibi, valid, fs=200, view=None):
     dur = t[-1] - t[0]
-    step = max(1, int(fs / 100))  # signal now reaches 16 Hz: keep >=100 Hz so the notch is not lost
+    step = max(1, int(fs / 50))  # signal is band-limited to 5 Hz, 50 Hz display is plenty
     hr = 60000.0 / ibi
     hr_smooth = pd.Series(np.where(valid, hr, np.nan)).rolling(10, center=True, min_periods=3).mean()
+    if view is None:
+        view = dict(t=t[::step], y=ppg[::step], pk_t=t[peaks], pk_y=ppg[peaks], ylabel="PPG (a.u.)")
 
     fig, axs = plt.subplots(3, 1, figsize=(14, 8), sharex=True,
                             gridspec_kw={"height_ratios": [2, 1.3, 1.3]})
-    axs[0].plot(t[::step], ppg[::step], lw=0.6, color="tab:blue")
-    axs[0].plot(t[peaks], ppg[peaks], "rv", ms=3)
-    axs[0].set_ylabel("PPG (a.u.)"); axs[0].set_title("Overview")
+    axs[0].plot(view["t"], view["y"], lw=0.6, color="tab:blue")
+    axs[0].plot(view["pk_t"], view["pk_y"], "rv", ms=3)
+    axs[0].set_ylabel(view["ylabel"]); axs[0].set_title("Pleth waveform (whole recording)")
 
     axs[1].plot(t_ibi[valid], hr[valid], ".", ms=3, color="tab:gray", alpha=0.6, label="beat-to-beat")
     axs[1].plot(t_ibi, hr_smooth, lw=1.8, color="tab:red", label="smoothed")
@@ -221,21 +263,33 @@ def overview_figure(t, ppg, peaks, ibi, t_ibi, valid, fs=200):
     return fig
 
 
-def zoom_figure(t, ppg, peaks, window, save_prefix=None, show=True):
+def _ylim(view, lo_t, hi_t):
+    m = (view["t"] >= lo_t) & (view["t"] <= hi_t) & np.isfinite(view["y"])
+    if not m.any():
+        return None
+    a, b = view["y"][m].min(), view["y"][m].max()
+    pad = 0.05 * max(b - a, 1e-9)
+    return a - pad, b + pad
+
+
+def zoom_figure(t, ppg, peaks, window, save_prefix=None, show=True, view=None):
     """Scrollable zoom window with a slider."""
     from matplotlib.widgets import Slider
+    if view is None:
+        view = dict(t=t, y=ppg, pk_t=t[peaks], pk_y=ppg[peaks], ylabel="PPG (a.u.)")
     t0, t1 = t[0], t[-1]
     window = min(window, t1 - t0)
     fig, ax = plt.subplots(figsize=(14, 4.5))
     plt.subplots_adjust(bottom=0.22)
-    ax.plot(t, ppg, lw=1.0, color="tab:blue")
-    ax.plot(t[peaks], ppg[peaks], "rv", ms=6)
-    ax.set_ylabel("PPG (a.u.)"); ax.set_xlabel("Time (mm:ss)")
-    ax.set_title(f"Zoom view ({window:.0f} s window): drag the slider")
-    ax.set_ylim(ppg.min() * 1.05, ppg.max() * 1.05)
+    ax.plot(view["t"], view["y"], lw=1.0, color="tab:blue")
+    ax.plot(view["pk_t"], view["pk_y"], "rv", ms=6)
+    ax.set_ylabel(view["ylabel"]); ax.set_xlabel("Time (mm:ss)")
+    ax.set_title(f"{window:.0f}-second zoom: drag the slider")
 
     def apply(start):
         ax.set_xlim(start, start + window)
+        yl = _ylim(view, start, start + window)
+        if yl: ax.set_ylim(*yl)
         set_time_axis(ax, window)
         fig.canvas.draw_idle()
 
@@ -248,19 +302,30 @@ def zoom_figure(t, ppg, peaks, window, save_prefix=None, show=True):
     return fig
 
 
-def save_snapshots(t, ppg, peaks, window, prefix):
+def save_snapshots(t, ppg, peaks, window, prefix, view=None):
     """Save zoom PNGs at start / middle / end of the recording."""
+    if view is None:
+        view = dict(t=t, y=ppg, pk_t=t[peaks], pk_y=ppg[peaks], ylabel="PPG (a.u.)")
     dur = t[-1] - t[0]
     window = min(window, dur)
     for label, s in [("start", t[0]), ("middle", t[0] + (dur - window) / 2), ("end", t[-1] - window)]:
         fig, ax = plt.subplots(figsize=(14, 4))
-        m = (t >= s) & (t <= s + window)
-        ax.plot(t[m], ppg[m], lw=1.0)
-        pk = peaks[(t[peaks] >= s) & (t[peaks] <= s + window)]
-        ax.plot(t[pk], ppg[pk], "rv", ms=6)
+        m = (view["t"] >= s) & (view["t"] <= s + window)
+        ax.plot(view["t"][m], view["y"][m], lw=1.0)
+        k = (view["pk_t"] >= s) & (view["pk_t"] <= s + window)
+        ax.plot(view["pk_t"][k], view["pk_y"][k], "rv", ms=6)
         ax.set_xlim(s, s + window); set_time_axis(ax, window)
-        ax.set_xlabel("Time (mm:ss)"); ax.set_ylabel("PPG (a.u.)"); ax.set_title(f"{label} segment")
+        yl = _ylim(view, s, s + window)
+        if yl: ax.set_ylim(*yl)
+        ax.set_xlabel("Time (mm:ss)"); ax.set_ylabel(view["ylabel"]); ax.set_title(f"{label} segment")
         fig.tight_layout(); fig.savefig(f"{prefix}_zoom_{label}.png", dpi=150); plt.close(fig)
+
+
+def write_monitor_csv(result, path):
+    """Monitor-format file: time, sample_index, pleth_raw, valid (60 Hz)."""
+    tm = result["t_mon"]
+    pd.DataFrame({"time_s": np.round(tm, 4), "sample_index": np.arange(len(tm)),
+                  "pleth_raw": result["pleth"], "valid": result["pleth_valid"]}).to_csv(path, index=False)
 
 
 def main():
@@ -270,6 +335,12 @@ def main():
     p.add_argument("--start", type=float, help="analyze from this time (s)")
     p.add_argument("--end", type=float, help="analyze up to this time (s)")
     p.add_argument("--no-show", action="store_true", help="save PNGs without opening windows")
+    p.add_argument("--style", choices=["monitor", "analysis"], default="monitor",
+                   help="monitor (default): causal filter + monitor look; analysis: zero-phase z-score")
+    p.add_argument("--mean", type=float, default=MON_MEAN, help="monitor-style pleth mean (counts)")
+    p.add_argument("--sd", type=float, default=MON_SD, help="monitor-style pleth SD (counts)")
+    p.add_argument("--csv-out", "--csv", dest="csv_out", action="store_true",
+                   help="also write <name>_monitor_style.csv (60 Hz, time,sample_index,pleth_raw,valid)")
     args = p.parse_args()
 
     if args.window <= 0 or not np.isfinite(args.window):
@@ -278,29 +349,25 @@ def main():
         # Select a GUI only on explicit interactive execution, never on import.
         backend = os.environ.get("PPG_GUI_BACKEND", "TkAgg")
         plt.switch_backend(backend)
-    result = analyze_file(args.csv, args.start, args.end)
+    result = analyze_file(args.csv, args.start, args.end, mean=args.mean, sd=args.sd)
     t, ppg, peaks, ibi, t_ibi, valid = (result[k] for k in ("t", "ppg", "peaks", "ibi", "t_ibi", "valid_ibi"))
     print(result["summary"])
     for warning in result["warnings"]: print("WARNING:", warning)
 
+    view = make_view(result, args.style)
     prefix = args.csv.rsplit(".", 1)[0]
-    f1 = overview_figure(t, ppg, peaks, ibi, t_ibi, valid, result["fs"])
+    f1 = overview_figure(t, ppg, peaks, ibi, t_ibi, valid, result["fs"], view=view)
     f1.savefig(f"{prefix}_overview.png", dpi=150)
-    save_snapshots(t, ppg, peaks, args.window, prefix)
-    ab = average_beat(ppg, result["fs"])
-    if ab:
-        fa, (a1, a2) = plt.subplots(1, 2, figsize=(14, 4.5))
-        for b in ab["beats"]: a1.plot(ab["x"], b, color="g", alpha=0.1, lw=0.8)
-        a1.plot(ab["x"], ab["mean"], "k", lw=2); a1.set_title("Aligned beats + mean"); a1.set_xlabel("% of beat")
-        a2.plot(ab["x"], ab["apg"], color="m"); a2.axhline(0, color="gray", lw=0.5)
-        a2.set_title("Second derivative (APG)"); a2.set_xlabel("% of beat")
-        fa.tight_layout(); fa.savefig(f"{prefix}_morphology.png", dpi=150); plt.close(fa)
-    print(f"Saved {prefix}_overview.png and {prefix}_zoom_*.png")
+    save_snapshots(t, ppg, peaks, args.window, prefix, view=view)
+    print(f"Saved {prefix}_overview.png and {prefix}_zoom_*.png  ({args.style} style)")
+    if args.csv_out:
+        write_monitor_csv(result, f"{prefix}_monitor_style.csv")
+        print(f"Saved {prefix}_monitor_style.csv")
 
     if args.no_show:
         plt.close(f1)
     if not args.no_show:
-        f2 = zoom_figure(t, ppg, peaks, args.window)
+        f2 = zoom_figure(t, ppg, peaks, args.window, view=view)
         plt.show()
 
 

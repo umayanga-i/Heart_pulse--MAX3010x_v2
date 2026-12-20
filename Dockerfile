@@ -8,7 +8,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
     && useradd --uid 10001 --create-home pleth \
     && mkdir /app/data && chown pleth:pleth /app/data
-COPY --chown=pleth:pleth analyze.py ./
+COPY --chown=pleth:pleth analyze.py analyze_v2.py analyze_v3.py ./
 COPY --chown=pleth:pleth app ./app
 COPY --chown=pleth:pleth static ./static
 USER pleth

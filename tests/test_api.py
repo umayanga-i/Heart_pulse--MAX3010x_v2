@@ -25,7 +25,12 @@ def login(client):
 
 
 def upload(client, path):
-    return client.post('/api/recordings', files={'file':('same.csv',path.read_bytes(),'text/csv')})
+    response = client.post('/api/recordings', files={'file':('same.csv',path.read_bytes(),'text/csv')})
+    # These regression cases exercise the original V1 waveform contract.
+    if response.status_code == 201:
+        rid = response.json()['id']
+        assert client.post(f'/api/recordings/{rid}/reanalyze', json={'version':'v1'}).status_code == 200
+    return response
 
 
 def test_subject_measurements_and_full_export(client, settings, csv_factory):
@@ -242,6 +247,8 @@ def test_analysis_serialized_and_queue_bounded(client,csv_factory,monkeypatch):
     login(client)
     path=csv_factory()
     storage=client.app.state.storage
+    def upload(client, path):
+        return client.post('/api/recordings', files={'file':('same.csv',path.read_bytes(),'text/csv')})
     original=storage.prepare
     release=threading.Event()
     started=threading.Event()

@@ -4,6 +4,28 @@ Private browser viewer and ESP32 CSV upload service for **https://pleth.umayanga
 
 The research algorithm remains in `analyze.py`: second-order 0.5–5 Hz Butterworth, `filtfilt`, inversion, normalization, original peak criteria, IBI rejection and 10-beat smoothing. PRV from PPG is not ECG-HRV. Estimates are research outputs; the app does not classify diagnoses, motion artifacts or ectopic beats.
 
+## Analysis versions
+
+Open an uploaded recording and use the **V1 / V2 / V3** panel above its details. Each switch processes the original CSV again, keeps the applied analysis range, and replaces the interactive plots and downloadable PNGs. New uploads and newly opened recordings default to V3. You can switch versions while viewing a recording; a failed switch retains the previous result.
+
+- **V1 — `analyze.py`:** zero-phase waveform and beat/IBI analysis, preserving the existing dashboard view.
+- **V2 — `analyze_v2.py`:** its 60 Hz monitor-style view, with HR/IBI calculated from the zero-phase signal. Display markers are aligned to the causal waveform.
+- **V3 — `analyze_v3.py`:** the attached monitor-conversion code, using a causal 0.5–5 Hz band-pass, inversion, 60 Hz resampling, and integer counts scaled to mean 90 / SD 37. Invalid samples are blank. The overview and default 10-second zoom show pleth. Mean HR, SDNN, RMSSD and accepted/rejected interval counts are calculated separately with V1 on the same selected range; they never use the causal waveform for beat timing.
+
+V1 and V2 currently contain identical script code; the dashboard selects their analysis and monitor views respectively. V3 shares its conversion function between the CLI and dashboard, with an additional constant-signal guard. Monitor counts are uncalibrated. Full ZIP exports include the selected version and, for V2/V3, `monitor_style.csv` with elapsed seconds, sample index, counts and validity. Original uploads are preserved.
+
+Open a recording’s three-dot menu and choose **Subject details** to add or edit subject data in a dialog. Use **Save details** (or **Save & export all data**) to save, and **Close ×** or Escape to dismiss it.
+
+The Analysis version panel sits directly above Pulse plot. In **Settings**, **Hide analysis warnings** hides filter/signal notices and remembers the preference in this browser; upload and connection errors remain visible. Hover or keyboard-focus a metric card to read its meaning.
+
+## Estimated SpO₂
+
+The top summary shows Mean HR, mean linear SpO₂ estimate, and Beats used / rejected. SDNN/RMSSD remain calculated in analysis exports. **Estimated SpO₂** is collapsed by default; expand it to inspect both formulas and the graph. Successful estimates omit the detailed status paragraph; unavailable-data messages remain visible when expanded.
+
+The SpO₂ section uses the supplied ratio-of-ratios algorithm on paired `red` / `ir` data and strictly increasing `host_time` timestamps in seconds. It derives sampling frequency from the median timestamp difference, applies a second-order 0.5–5 Hz zero-phase filter, and calculates AC standard deviation / DC mean in 5-second windows with 1-second steps. Both `110 − 25R` and `−45.060R² + 30.354R + 94.845` appear with mean/min/max and a graph, in all analysis versions and for the selected range. Plot times are elapsed seconds from the first timestamp.
+
+These are uncalibrated estimates, not measurements for medical decisions. Formula outputs are not clipped; the chart auto-scales so extrapolated values remain visible. Windows with constant, nonpositive, saturated or discontinuous samples are excluded. Missing columns, invalid timestamps or insufficient data show an unavailable message while preserving the PPG analysis. Estimates are included in exported analysis JSON. Existing recordings recalculate when opened to populate this section.
+
 ## Reading the dashboard metrics
 
 The MAX30102 detects changes in blood volume in your finger. The time between two consecutive pulse peaks is an **inter-beat interval (IBI)**, measured in milliseconds (ms). Even at a steady average heart rate, these intervals can vary. The dashboard measures **pulse rate variability (PRV)** from the optical signal, not heart rate variability (HRV) measured by an ECG.

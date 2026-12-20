@@ -10,6 +10,7 @@ import re
 import shutil
 import uuid
 import zipfile
+from typing import Literal
 
 import numpy as np
 from fastapi import FastAPI, Request, HTTPException, Depends
@@ -64,6 +65,7 @@ class Details(BaseModel):
 
 
 class Range(BaseModel):
+    version: Literal['v1', 'v2', 'v3'] | None = None
     model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
     start: float | None = Field(default=None, ge=0)
     end: float | None = Field(default=None, ge=0)
@@ -174,13 +176,13 @@ def create_app(data_dir=None, app_password=None, esp_api_key=None, session_secre
         except (ValueError,TypeError):
             raise HTTPException(400,'Invalid details. Send a JSON object with the subject fields.')
 
-    async def do_analysis(rid, start=None, end=None, metadata=None):
+    async def do_analysis(rid, start=None, end=None, metadata=None, version=None):
         # Cancellation must not release the lock while a worker still uses Matplotlib.
         async with analysis_lock:
             async with state_lock:
                 if metadata is None: recording(rid)
             try:
-                generation, result = await run_in_threadpool(storage.prepare,rid,start,end)
+                generation, result = await run_in_threadpool(storage.prepare,rid,start,end,version)
                 async with state_lock:
                     await run_in_threadpool(storage.publish,rid,generation,result,metadata,start,end)
             except (ValueError,UnicodeError) as exc:
@@ -291,7 +293,8 @@ def create_app(data_dir=None, app_password=None, esp_api_key=None, session_secre
                     selected = peaks[(peaks>=left)&(peaks<right)]
                     step = max(1,int(np.ceil(len(selected)/8000)))
                     selected=selected[::step]
-                    return clean(dict(t=t[indices],ppg=ppg[indices],peak_t=t[selected],peak_ppg=ppg[selected]))
+                    return clean(dict(t=t[indices],ppg=ppg[indices],peak_t=t[selected],peak_ppg=ppg[selected],
+                                      ylabel='PPG (a.u.)' if row['analysis_version'] == 'v1' else 'Pleth (monitor counts)'))
             return await run_in_threadpool(extract)
 
     @app.patch('/api/recordings/{rid}',dependencies=[Depends(browser)])
@@ -307,7 +310,7 @@ def create_app(data_dir=None, app_password=None, esp_api_key=None, session_secre
     async def reanalyze(rid: str,request: Request):
         recording(rid)
         values = await details_body(request,Range)
-        await do_analysis(rid,values.start,values.end)
+        await do_analysis(rid,values.start,values.end,version=values.version)
         async with state_lock:
             row = recording(rid)
             return {**public(row),'analysis':await run_in_threadpool(storage.result,row)}
@@ -346,6 +349,8 @@ def create_app(data_dir=None, app_password=None, esp_api_key=None, session_secre
                         z.writestr('recording.csv',table.getvalue())
                         for name in ('result.json','signal.npz','analysis_overview.png','analysis_zoom_start.png','analysis_zoom_middle.png','analysis_zoom_end.png'):
                             z.write(generated/name,name)
+                        if (generated/'monitor_style.csv').exists():
+                            z.write(generated/'monitor_style.csv', 'monitor_style.csv')
                         with np.load(generated/'signal.npz') as signal:
                             table = io.StringIO()
                             writer = csv.writer(table)

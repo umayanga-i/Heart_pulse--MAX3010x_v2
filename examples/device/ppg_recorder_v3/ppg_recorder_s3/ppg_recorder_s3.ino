@@ -1,4 +1,4 @@
-// ESP32-S3 dual-core PPG recorder: MAX30102 + OLED 128x32 + microSD + button deep-sleep wake
+// ESP32-S3 dual-core PPG recorder _ v3: MAX30102 + OLED 128x32 + microSD + button deep-sleep wake
 // 1
 //   CORE 1 : MAX30102 acquisition only. Raw samples go straight into RAM (nothing slow can disturb it).
 //   CORE 0 : OLED task (recording status / battery) and storage task (writes the CSV AFTER recording).
@@ -663,7 +663,6 @@ void setup() {
 #endif
   if (!sdOk && !flashOk) { ui(UI_MSG, "NO STORAGE", "SD mount failed", "Cannot save recording"); delay(5000); goSleep(); }
   if (sdOk) { ui(UI_MSG, "SD ready", "Recording to SD card"); delay(1500); }
-  else { ui(UI_MSG, "SD card", "not ready", "Connect to charging", "to save data to SD"); delay(2500); }
 
   // Recover and upload old recordings before waiting for a new recording.
   recoverFlashToSd();

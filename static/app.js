@@ -1,6 +1,6 @@
 'use strict';
 const $ = id=>document.getElementById(id);
-const state={rows:[],selected:null,detail:null,version:0,fetch:null,zoomFetch:null,zoomVersion:0,loggedIn:false,uploading:false,listFetch:null};
+const state={rows:[],selected:null,detail:null,version:0,fetch:null,zoomFetch:null,zoomVersion:0,loggedIn:false,uploading:false,listFetch:null,analyzing:false};
 const make=(tag,text,className)=>{const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(className)el.className=className;return el;};
 const fmt=(v,d=1)=>v===null||v===undefined?'n/a':Number(v).toFixed(d);
 const date=value=>new Date(value).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'});
@@ -8,9 +8,10 @@ function message(text,isError=false){$('message').textContent=text;$('message').
 function showLogin(){
   stopPlayback();
   hideSavedToast();
+  $('details-dialog').close();
   state.loggedIn=false;state.rows=[];state.selected=null;state.detail=null;state.version++;state.fetch?.abort();state.zoomFetch?.abort();
   $('sidebar').inert=true;$('viewer').hidden=true;$('empty').hidden=false;$('loading').hidden=true;$('logout').hidden=true;
-  for(const id of ['overview','zoom'])if($(id).data)Plotly.purge(id);
+  for(const id of ['overview','zoom','spo2-chart'])if($(id).data)Plotly.purge(id);
   for(const id of ['recording-title','uploaded','chips','metrics','warnings'])$(id).replaceChildren();
   $('recordings').replaceChildren();$('count').textContent='0';$('details-form').reset();$('rename-input').hidden=true;
   for(const el of document.querySelectorAll('.upload-trigger'))el.disabled=true;
@@ -41,7 +42,7 @@ function renderList(){
     const content=make('div',undefined,'menu-content');
     const action=(label,handler,danger=false)=>{const button=make('button',label,danger?'danger':'');button.addEventListener('click',async()=>{menu.open=false;try{await handler();}catch(error){message(error.message,true);}});content.append(button);};
     action('Rename',async()=>{await selectRecording(row.id);if(state.selected===row.id)startRename();});
-    action('Edit details',async()=>{await selectRecording(row.id);if(state.selected===row.id){setDetailsCollapsed(false);$('details-form').elements.subject_name.focus();}});
+    action('Subject details',async()=>{await selectRecording(row.id);if(state.selected===row.id&&state.detail){$('details-dialog').showModal();$('details-form').elements.subject_name.focus();}});
     for(const [label,type] of [['Export all data (ZIP)','all'],['Download CSV','original'],['Download overview PNG','analysis_overview']]){const link=make('a',label);link.href=download(row.id,type);link.download='';content.append(link);}
     action('Delete recording',()=>deleteRecording(row),true);menu.append(summary,content);
     const meta=make('div',undefined,'record-meta');meta.append(make('span',row.source==='esp'?'ESP':'Web','badge'),make('span',PlethCharts.time(row.duration)),make('span',`${fmt(row.mean_hr,0)} bpm`,'badge hr-badge'));
@@ -59,32 +60,81 @@ async function refreshList(){
 }
 function closeDrawer(){document.body.classList.remove('drawer-open');$('backdrop').hidden=true;$('drawer-open').setAttribute('aria-expanded','false');if(matchMedia('(max-width:760px)').matches)$('sidebar').inert=true;}
 async function selectRecording(id){
+  $('details-dialog').close();
   stopPlayback();
   const version=++state.version;state.fetch?.abort();state.zoomFetch?.abort();state.zoomVersion++;
   const controller=new AbortController();state.fetch=controller;state.selected=id;state.detail=null;
   $('viewer').hidden=true;$('loading').hidden=false;$('empty').hidden=true;$('rename-input').hidden=true;$('recording-title').hidden=false;message('');renderList();closeDrawer();
   try{
-    const detail=await api('/api/recordings/'+id,{signal:controller.signal});
+    let detail=await api('/api/recordings/'+id,{signal:controller.signal});
+    if(version!==state.version||state.selected!==id)return;
+    if(detail.analysis_version!=='v3'||detail.analysis.metrics_source!=='v1'||!detail.analysis.spo2){
+      detail=await api(`/api/recordings/${id}/reanalyze`,{method:'POST',body:JSON.stringify({version:'v3',start:detail.analysis_start,end:detail.analysis_end}),signal:controller.signal});
+    }
     if(version!==state.version||state.selected!==id)return;
     state.detail=detail;$('recording-title').textContent=detail.name;$('source').textContent=detail.source==='esp'?'ESP':'Web';$('uploaded').textContent='Uploaded '+date(detail.created_at);
     for(const key of ['subject_name','age','height_cm','weight_kg','gender','notes'])$('details-form').elements[key].value=detail[key]??(key==='gender'?'unspecified':'');
-    $('details-status').textContent='';$('details-status').classList.remove('error');setDetailsCollapsed(false);hideSavedToast();$('range-status').textContent='';
+    $('details-status').textContent='';$('details-status').classList.remove('error');hideSavedToast();$('range-status').textContent='';
     for(const [control,type] of [['download-all','all'],['download-overview','analysis_overview'],['download-zooms','analysis_zoom_zip'],['download-csv','original']])$(control).href=download(id,type);
     $('viewer').hidden=false;await renderAnalysis(detail,version);
   }catch(error){if(error.name!=='AbortError'&&version===state.version){message(error.message,true);$('empty').hidden=false;}}
   finally{if(version===state.version)$('loading').hidden=true;}
 }
+document.addEventListener('click',event=>{
+  if(!$('settings-menu').contains(event.target))$('settings-menu').open=false;
+});
+document.addEventListener('keydown',event=>{
+  if(event.key==='Escape'&&$('settings-menu').open){
+    $('settings-menu').open=false;$('settings-menu').querySelector('summary').focus();
+  }
+});
+const metricHelp={
+  'Mean HR':'Average pulse rate in beats per minute: 60,000 divided by the mean accepted inter-beat interval in milliseconds.',
+  'SpO₂':'Mean estimated oxygen saturation from the linear formula 110 − 25R over the selected range. Uncalibrated red/IR estimate; expand Estimated SpO₂ to compare both formulas.',
+  'Beats used / rejected':'Number of inter-beat intervals accepted or rejected by the signal filter. The detected count is pulse peaks; the first peak starts the first interval.'
+};
+function updateWarningVisibility(){
+  $('warnings').hidden=$('hide-warnings').checked||!$('warnings').childElementCount;
+}
+try{$('hide-warnings').checked=localStorage.getItem('pleth-hide-warnings')==='true';}catch{}
+$('hide-warnings').addEventListener('change',()=>{
+  try{localStorage.setItem('pleth-hide-warnings',String($('hide-warnings').checked));}catch{}
+  updateWarningVisibility();
+});
 async function renderAnalysis(detail,version){
   if(version!==state.version)return;
   stopPlayback();
-  const a=detail.analysis,s=a.summary;
+  const a=detail.analysis,s=a.summary,algorithm=detail.analysis_version||'v1';
+  for(const b of document.querySelectorAll('[data-analysis-version]'))b.setAttribute('aria-pressed',String(b.dataset.analysisVersion===algorithm));
+  $('version-description').textContent={v1:'V1 · Zero-phase analysis',v2:'V2 · Monitor display with beat analysis',v3:'V3 · Monitor pleth · 60 Hz'}[algorithm];
+  $('filter-description').textContent=algorithm==='v1'?'0.5–5 Hz · zero-phase filtered':'0.5–5 Hz · causal filtered · 60 Hz';
+  $('metrics').hidden=false;$('prv-note').hidden=false;
+  $('prv-note').textContent=algorithm==='v3'?'Metrics from V1 zero-phase analysis · PRV from PPG, not ECG-HRV':'PRV from PPG, not ECG-HRV';
+  $('version-status').textContent='';
   $('chips').replaceChildren(...[`${fmt(a.fs)} Hz · ${{forced:'forced',measured:'measured',host_time:'host-time',nominal:'nominal',default:'default'}[a.fs_source]}`,PlethCharts.time(a.duration)+' duration',a.total_samples.toLocaleString()+' samples'].map(t=>make('span',t,'chip')));
-  $('metrics').replaceChildren(...[['Mean HR',fmt(s.mean_hr_bpm),'bpm',''],['SDNN',fmt(s.sdnn_ms),'ms',''],['RMSSD',fmt(s.rmssd_ms),'ms',''],['Beats used / rejected',`${s.beats_used} / ${s.beats_rejected}`,'',`${s.beats} detected`]].map(([label,value,unit,note])=>{const card=make('div',undefined,'metric'),number=make('div',value,'metric-value');number.append(make('small',unit));card.append(make('div',label,'metric-label'),number);if(note)card.append(make('div',note,'metric-note'));return card;}));
-  $('warnings').replaceChildren(...a.warnings.map(w=>make('p',w)));$('warnings').hidden=!a.warnings.length;
+  $('metrics').replaceChildren(...[['Mean HR',fmt(s.mean_hr_bpm),'bpm',''],['SpO₂',fmt(a.spo2?.summary?.linear?.mean),'%','Estimated · linear'],['Beats used / rejected',`${s.beats_used} / ${s.beats_rejected}`,'',`${s.beats} detected`]].map(([label,value,unit,note])=>{const card=make('div',undefined,'metric'),number=make('div',value,'metric-value');card.tabIndex=0;const help=make('span',metricHelp[label],'metric-tooltip');help.id='metric-help-'+label.split(' ')[0].toLowerCase();help.setAttribute('role','tooltip');card.setAttribute('aria-describedby',help.id);card.append(help);number.append(make('small',unit));card.append(make('div',label,'metric-label'),number);if(note)card.append(make('div',note,'metric-note'));return card;}));
+  $('warnings').replaceChildren(...a.warnings.map(w=>make('p',w)));updateWarningVisibility();
   $('range-form').elements.start.value=detail.analysis_start??'';$('range-form').elements.end.value=detail.analysis_end??'';
-  $('window').value=Math.min(15,a.analysis_end-a.analysis_start);$('zoom-start').min=a.analysis_start;$('zoom-start').value=a.analysis_start;
-  await PlethCharts.overview(a,detail.id+':'+a.analysis_start+':'+a.analysis_end);
+  $('window').value=Math.min(algorithm==='v3'?10:15,a.analysis_end-a.analysis_start);$('zoom-start').min=a.analysis_start;$('zoom-start').value=a.analysis_start;
+  await PlethCharts.overview(a,detail.id+':'+algorithm+':'+version+':'+a.analysis_start+':'+a.analysis_end);
+  if(version===state.version)await renderSpo2(a.spo2);
   if(version===state.version)await updateZoom();
+}
+$('spo2-panel').addEventListener('toggle',()=>{
+  if($('spo2-panel').open&&state.detail)renderSpo2(state.detail.analysis.spo2);
+});
+async function renderSpo2(data){
+  const ready=data?.status==='ready';
+  $('spo2-status').textContent=ready?'':data?.message||'Reanalyze this recording to calculate SpO₂.';
+  $('spo2-status').hidden=ready;
+  $('spo2-chart').hidden=!ready;$('spo2-metrics').replaceChildren();
+  if(!ready){if($('spo2-chart').data)Plotly.purge('spo2-chart');return;}
+  for(const [key,label] of [['linear','SpO₂ · 110 − 25R'],['quadratic','SpO₂ · Maxim quadratic'],['ratio','Ratio R']]){
+    const values=data.summary[key],card=make('div',undefined,'metric');
+    card.append(make('div',label,'metric-label'),make('div',fmt(values.mean,key==='ratio'?3:1)+(key==='ratio'?'':'%'),'metric-value'),make('div',`Mean · min ${fmt(values.min,2)} / max ${fmt(values.max,2)}`,'metric-note'));
+    $('spo2-metrics').append(card);
+  }
+  if($('spo2-panel').open)await PlethCharts.spo2(data);
 }
 let zoomTimer, playbackFrame, playbackFetch, playbackRun=0, playing=false;
 function stopPlayback(){
@@ -210,25 +260,36 @@ $('logout').addEventListener('click',async()=>{try{await api('/api/logout',{meth
 let savedToastTimer;
 function hideSavedToast(){clearTimeout(savedToastTimer);$('saved-toast').hidden=true;}
 function showSavedToast(){hideSavedToast();$('saved-toast').hidden=false;savedToastTimer=setTimeout(hideSavedToast,3000);}
-function setDetailsCollapsed(collapsed){
-  if(collapsed&&$('details-form').contains(document.activeElement))$('details-toggle').focus();
-  $('details-form').hidden=collapsed;
-  $('details-card').classList.toggle('collapsed',collapsed);
-  $('details-toggle').setAttribute('aria-expanded',String(!collapsed));
-  $('details-toggle').textContent=collapsed?'Edit details':'Minimize';
-}
-$('details-toggle').addEventListener('click',()=>setDetailsCollapsed(!$('details-form').hidden));
+$('details-close').addEventListener('click',()=>$('details-dialog').close());
 $('details-form').addEventListener('input',()=>{$('details-status').classList.remove('error');$('details-status').textContent='Unsaved changes';});
-$('details-form').addEventListener('submit',async event=>{event.preventDefault();const id=state.selected,version=state.version,form=event.currentTarget,button=event.submitter;const values=Object.fromEntries(new FormData(form));for(const key of ['age','height_cm','weight_kg'])values[key]=values[key]===''?null:Number(values[key]);for(const key of Object.keys(values))if((values[key]??'')===(state.detail?.[key]??''))delete values[key];button.disabled=true;try{await api('/api/recordings/'+id,{method:'PATCH',body:JSON.stringify(values)});if(version===state.version){Object.assign(state.detail,values);$('details-status').classList.remove('error');$('details-status').textContent='Details saved';setDetailsCollapsed(true);showSavedToast();if(button.value==='export'){const link=document.createElement('a');link.href=download(id,'all');link.download='';document.body.append(link);link.click();link.remove();}}await refreshList();}catch(error){if(version===state.version){$('details-status').textContent=error.message;$('details-status').classList.add('error');}}finally{button.disabled=false;}});
-async function applyRange(full=false){
-  stopPlayback();
-  const id=state.selected,version=state.version;if(!id)return;
-  const form=$('range-form'),values={start:full||form.elements.start.value===''?null:Number(form.elements.start.value),end:full||form.elements.end.value===''?null:Number(form.elements.end.value)};
-  for(const b of form.querySelectorAll('button'))b.disabled=true;$('range-status').textContent='Analyzing…';
-  try{const detail=await api(`/api/recordings/${id}/reanalyze`,{method:'POST',body:JSON.stringify(values)});if(version===state.version){state.detail={...state.detail,analysis:detail.analysis,analysis_start:detail.analysis_start,analysis_end:detail.analysis_end};await renderAnalysis(state.detail,version);$('range-status').textContent='Analysis updated.';}await refreshList();}
-  catch(error){if(version===state.version)$('range-status').textContent=error.message+' Previous analysis is still shown.';}
-  finally{for(const b of form.querySelectorAll('button'))b.disabled=false;}
+$('details-form').addEventListener('submit',async event=>{event.preventDefault();const id=state.selected,version=state.version,form=event.currentTarget,button=event.submitter;const values=Object.fromEntries(new FormData(form));for(const key of ['age','height_cm','weight_kg'])values[key]=values[key]===''?null:Number(values[key]);for(const key of Object.keys(values))if((values[key]??'')===(state.detail?.[key]??''))delete values[key];button.disabled=true;try{await api('/api/recordings/'+id,{method:'PATCH',body:JSON.stringify(values)});if(version===state.version){Object.assign(state.detail,values);$('details-status').classList.remove('error');$('details-status').textContent='Details saved';$('details-dialog').close();showSavedToast();if(button.value==='export'){const link=document.createElement('a');link.href=download(id,'all');link.download='';document.body.append(link);link.click();link.remove();}}await refreshList();}catch(error){if(version===state.version){$('details-status').textContent=error.message;$('details-status').classList.add('error');}}finally{button.disabled=false;}});
+async function applyRange(full=false,algorithm=null){
+  if(state.analyzing||!state.detail)return;
+  stopPlayback();clearTimeout(zoomTimer);state.zoomFetch?.abort();state.zoomVersion++;
+  const id=state.selected,version=++state.version;
+  const form=$('range-form'),values={
+    start:algorithm?state.detail.analysis_start:full||form.elements.start.value===''?null:Number(form.elements.start.value),
+    end:algorithm?state.detail.analysis_end:full||form.elements.end.value===''?null:Number(form.elements.end.value),
+    version:algorithm||state.detail.analysis_version||'v1'
+  };
+  state.analyzing=true;
+  const controls=[...form.querySelectorAll('button'),...document.querySelectorAll('[data-analysis-version]')];
+  for(const b of controls)b.disabled=true;
+  $('range-status').textContent='Analyzing…';$('version-status').textContent='Generating '+values.version.toUpperCase()+' plots…';
+  const chartCards=document.querySelectorAll('.chart-card');for(const card of chartCards)card.inert=true;
+  try{
+    const detail=await api(`/api/recordings/${id}/reanalyze`,{method:'POST',body:JSON.stringify(values)});
+    if(version===state.version&&id===state.selected){
+      state.detail={...state.detail,...detail};await renderAnalysis(state.detail,version);
+      $('range-status').textContent='Analysis updated.';$('version-status').textContent=values.version.toUpperCase()+' plots ready.';
+    }
+    await refreshList();
+  }catch(error){if(version===state.version){$('range-status').textContent=error.message+' Previous analysis is still shown.';$('version-status').textContent='Could not change analysis. Previous plots are still shown.';}}
+  finally{state.analyzing=false;for(const b of controls)b.disabled=false;for(const card of chartCards)card.inert=false;}
 }
+for(const button of document.querySelectorAll('[data-analysis-version]'))button.addEventListener('click',()=>{
+  if(button.dataset.analysisVersion!==(state.detail?.analysis_version||'v1'))applyRange(false,button.dataset.analysisVersion);
+});
 $('range-form').addEventListener('submit',event=>{event.preventDefault();applyRange();});$('range-reset').addEventListener('click',()=>applyRange(true));
 $('recording-title').addEventListener('click',startRename);$('rename-input').addEventListener('blur',()=>finishRename());$('rename-input').addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();finishRename();}if(event.key==='Escape')finishRename(true);});
 $('search').addEventListener('input',renderList);
@@ -243,6 +304,6 @@ document.addEventListener('keydown',event=>{if(event.key==='Escape'&&document.bo
 matchMedia('(max-width:760px)').addEventListener('change',()=>{closeDrawer();$('sidebar').inert=!state.loggedIn||matchMedia('(max-width:760px)').matches;});
 function theme(value){document.documentElement.dataset.theme=value;$('theme').textContent=value==='dark'?'Light mode':'Dark mode';try{localStorage.setItem('pleth-theme',value);}catch{}}
 let initialTheme;try{initialTheme=localStorage.getItem('pleth-theme');}catch{}theme(initialTheme||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light'));
-$('theme').addEventListener('click',async()=>{stopPlayback();theme(document.documentElement.dataset.theme==='dark'?'light':'dark');if(state.detail){await PlethCharts.overview(state.detail.analysis,state.selected);await updateZoom();}});
+$('theme').addEventListener('click',async()=>{stopPlayback();theme(document.documentElement.dataset.theme==='dark'?'light':'dark');if(state.detail){await PlethCharts.overview(state.detail.analysis,state.selected);await updateZoom();await renderSpo2(state.detail.analysis.spo2);}});
 setInterval(refreshList,10000);
 (async()=>{try{state.rows=await api('/api/recordings');authenticated();renderList();if(state.rows.length)await selectRecording(state.rows[0].id);}catch{showLogin();}})();
