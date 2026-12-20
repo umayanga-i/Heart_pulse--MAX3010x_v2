@@ -42,7 +42,7 @@ function renderList(){
     const action=(label,handler,danger=false)=>{const button=make('button',label,danger?'danger':'');button.addEventListener('click',async()=>{menu.open=false;try{await handler();}catch(error){message(error.message,true);}});content.append(button);};
     action('Rename',async()=>{await selectRecording(row.id);if(state.selected===row.id)startRename();});
     action('Edit details',async()=>{await selectRecording(row.id);if(state.selected===row.id){setDetailsCollapsed(false);$('details-form').elements.subject_name.focus();}});
-    for(const [label,type] of [['Download CSV','original'],['Download overview PNG','analysis_overview']]){const link=make('a',label);link.href=download(row.id,type);link.download='';content.append(link);}
+    for(const [label,type] of [['Export all data (ZIP)','all'],['Download CSV','original'],['Download overview PNG','analysis_overview']]){const link=make('a',label);link.href=download(row.id,type);link.download='';content.append(link);}
     action('Delete recording',()=>deleteRecording(row),true);menu.append(summary,content);
     const meta=make('div',undefined,'record-meta');meta.append(make('span',row.source==='esp'?'ESP':'Web','badge'),make('span',PlethCharts.time(row.duration)),make('span',`${fmt(row.mean_hr,0)} bpm`,'badge hr-badge'));
     item.append(select,menu,meta);return item;
@@ -67,9 +67,9 @@ async function selectRecording(id){
     const detail=await api('/api/recordings/'+id,{signal:controller.signal});
     if(version!==state.version||state.selected!==id)return;
     state.detail=detail;$('recording-title').textContent=detail.name;$('source').textContent=detail.source==='esp'?'ESP':'Web';$('uploaded').textContent='Uploaded '+date(detail.created_at);
-    for(const key of ['subject_name','age','gender','notes'])$('details-form').elements[key].value=detail[key]??'';
+    for(const key of ['subject_name','age','height_cm','weight_kg','gender','notes'])$('details-form').elements[key].value=detail[key]??(key==='gender'?'unspecified':'');
     $('details-status').textContent='';$('details-status').classList.remove('error');setDetailsCollapsed(false);hideSavedToast();$('range-status').textContent='';
-    for(const [control,type] of [['download-overview','analysis_overview'],['download-zooms','analysis_zoom_zip'],['download-csv','original']])$(control).href=download(id,type);
+    for(const [control,type] of [['download-all','all'],['download-overview','analysis_overview'],['download-zooms','analysis_zoom_zip'],['download-csv','original']])$(control).href=download(id,type);
     $('viewer').hidden=false;await renderAnalysis(detail,version);
   }catch(error){if(error.name!=='AbortError'&&version===state.version){message(error.message,true);$('empty').hidden=false;}}
   finally{if(version===state.version)$('loading').hidden=true;}
@@ -82,7 +82,7 @@ async function renderAnalysis(detail,version){
   $('metrics').replaceChildren(...[['Mean HR',fmt(s.mean_hr_bpm),'bpm',''],['SDNN',fmt(s.sdnn_ms),'ms',''],['RMSSD',fmt(s.rmssd_ms),'ms',''],['Beats used / rejected',`${s.beats_used} / ${s.beats_rejected}`,'',`${s.beats} detected`]].map(([label,value,unit,note])=>{const card=make('div',undefined,'metric'),number=make('div',value,'metric-value');number.append(make('small',unit));card.append(make('div',label,'metric-label'),number);if(note)card.append(make('div',note,'metric-note'));return card;}));
   $('warnings').replaceChildren(...a.warnings.map(w=>make('p',w)));$('warnings').hidden=!a.warnings.length;
   $('range-form').elements.start.value=detail.analysis_start??'';$('range-form').elements.end.value=detail.analysis_end??'';
-  $('window').value=Math.min(6,a.analysis_end-a.analysis_start);$('zoom-start').min=a.analysis_start;$('zoom-start').value=a.analysis_start;
+  $('window').value=Math.min(15,a.analysis_end-a.analysis_start);$('zoom-start').min=a.analysis_start;$('zoom-start').value=a.analysis_start;
   await PlethCharts.overview(a,detail.id+':'+a.analysis_start+':'+a.analysis_end);
   if(version===state.version)await updateZoom();
 }
@@ -100,7 +100,7 @@ async function togglePlayback(){
   const run=++playbackRun,id=state.selected,a=state.detail.analysis;
   const active=()=>playing&&run===playbackRun;
   const span=a.analysis_end-a.analysis_start;
-  const windowSize=Math.min(span,Math.max(.1,Number($('window').value)||6));
+  const windowSize=Math.min(span,Math.max(.1,Number($('window').value)||15));
   const lastStart=a.analysis_end-windowSize;
   let position=Math.max(a.analysis_start,Math.min(lastStart,Number($('zoom-start').value)));
   if(position>=lastStart)position=a.analysis_start;
@@ -164,7 +164,7 @@ async function updateZoom(){
   const id=state.selected,version=state.version,zv=++state.zoomVersion,a=state.detail.analysis;
   state.zoomFetch?.abort();const controller=new AbortController();state.zoomFetch=controller;
   const span=a.analysis_end-a.analysis_start;
-  let windowSize=Number($('window').value);if(!Number.isFinite(windowSize)||windowSize<=0)windowSize=6;
+  let windowSize=Number($('window').value);if(!Number.isFinite(windowSize)||windowSize<=0)windowSize=15;
   windowSize=Math.min(Math.max(.1,windowSize),span);$('window').value=windowSize;
   const start=Math.min(Math.max(Number($('zoom-start').value),a.analysis_start),a.analysis_end-windowSize);
   $('zoom-start').max=Math.max(a.analysis_start,a.analysis_end-windowSize);$('zoom-start').value=start;
@@ -219,7 +219,7 @@ function setDetailsCollapsed(collapsed){
 }
 $('details-toggle').addEventListener('click',()=>setDetailsCollapsed(!$('details-form').hidden));
 $('details-form').addEventListener('input',()=>{$('details-status').classList.remove('error');$('details-status').textContent='Unsaved changes';});
-$('details-form').addEventListener('submit',async event=>{event.preventDefault();const id=state.selected,version=state.version,form=event.currentTarget,button=event.submitter;const values=Object.fromEntries(new FormData(form));values.age=values.age===''?null:Number(values.age);button.disabled=true;try{await api('/api/recordings/'+id,{method:'PATCH',body:JSON.stringify(values)});if(version===state.version){Object.assign(state.detail,values);$('details-status').classList.remove('error');$('details-status').textContent='Details saved';setDetailsCollapsed(true);showSavedToast();}await refreshList();}catch(error){if(version===state.version){$('details-status').textContent=error.message;$('details-status').classList.add('error');}}finally{button.disabled=false;}});
+$('details-form').addEventListener('submit',async event=>{event.preventDefault();const id=state.selected,version=state.version,form=event.currentTarget,button=event.submitter;const values=Object.fromEntries(new FormData(form));for(const key of ['age','height_cm','weight_kg'])values[key]=values[key]===''?null:Number(values[key]);for(const key of Object.keys(values))if((values[key]??'')===(state.detail?.[key]??''))delete values[key];button.disabled=true;try{await api('/api/recordings/'+id,{method:'PATCH',body:JSON.stringify(values)});if(version===state.version){Object.assign(state.detail,values);$('details-status').classList.remove('error');$('details-status').textContent='Details saved';setDetailsCollapsed(true);showSavedToast();if(button.value==='export'){const link=document.createElement('a');link.href=download(id,'all');link.download='';document.body.append(link);link.click();link.remove();}}await refreshList();}catch(error){if(version===state.version){$('details-status').textContent=error.message;$('details-status').classList.add('error');}}finally{button.disabled=false;}});
 async function applyRange(full=false){
   stopPlayback();
   const id=state.selected,version=state.version;if(!id)return;

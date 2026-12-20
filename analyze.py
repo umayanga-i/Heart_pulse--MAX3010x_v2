@@ -142,19 +142,43 @@ def analyze_file(csv_path, start=None, end=None, fs=None):
 
 
 # ---------- processing ----------
-def process(ir, fs):
-    b, a = butter(2, [0.5, 5.0], btype="band", fs=fs)
-    ppg = np.zeros(len(ir)) if np.ptp(ir) == 0 else -filtfilt(b, a, ir)              # invert: more blood = less reflected light
-    std = np.std(ppg)
-    ppg = (ppg - np.mean(ppg)) / std if std > 0 else np.zeros(len(ir))
+def _bandpass(ir, fs, lo, hi):
+    b, a = butter(2, [lo, hi], btype="band", fs=fs)
+    x = -filtfilt(b, a, ir)               # invert: more blood = less reflected light
+    std = np.std(x)
+    return (x - np.mean(x)) / std if std > 0 else np.zeros(len(ir))
 
-    peaks, _ = find_peaks(ppg, distance=int(0.3 * fs), prominence=0.5)
+
+def process(ir, fs):
+    if np.ptp(ir) == 0:
+        ppg = np.zeros(len(ir))
+    else:
+        # Narrow band (0.5-5 Hz) only for beat detection: robust, no false peaks from the notch.
+        det = _bandpass(ir, fs, 0.5, 5.0)
+        # Wide band (0.4-16 Hz) for display/morphology: keeps dicrotic notch + diastolic peak.
+        ppg = _bandpass(ir, fs, 0.4, min(16.0, 0.45 * fs))
+    peaks, _ = find_peaks(det if np.ptp(ir) else ppg, distance=int(0.3 * fs), prominence=0.5)
     ibi = np.diff(peaks) / fs * 1000.0     # ms
     t_ibi = peaks[1:] / fs                 # time of the beat ending each interval
 
     med = pd.Series(ibi).rolling(5, center=True, min_periods=1).median().values
     valid = np.abs(ibi - med) < 0.2 * med
     return ppg, peaks, ibi, t_ibi, valid
+
+
+def average_beat(ppg, fs, n=300):
+    """Foot-to-foot aligned mean beat + second derivative (APG) for notch / diastolic peak."""
+    from scipy.signal import savgol_filter
+    feet, _ = find_peaks(-ppg, distance=int(0.4 * fs), prominence=0.5)
+    B = []
+    for f0, f1 in zip(feet[:-1], feet[1:]):
+        if not 0.4 < (f1 - f0) / fs < 1.1: continue
+        s = ppg[f0:f1 + 1]; s = (s - s.min()) / (s.max() - s.min())
+        B.append(np.interp(np.linspace(0, 1, n), np.linspace(0, 1, len(s)), s))
+    if len(B) < 5: return None
+    B = np.array(B); avg = B.mean(0)
+    return dict(x=np.linspace(0, 100, n), beats=B, mean=avg,
+                apg=savgol_filter(avg, 41, 3, deriv=2))
 
 
 def summarize(ibi, valid, n_peaks):
@@ -170,7 +194,7 @@ def summarize(ibi, valid, n_peaks):
 # ---------- plotting ----------
 def overview_figure(t, ppg, peaks, ibi, t_ibi, valid, fs=200):
     dur = t[-1] - t[0]
-    step = max(1, int(fs / 50))  # signal is band-limited to 5 Hz, 50 Hz display is plenty
+    step = max(1, int(fs / 100))  # signal now reaches 16 Hz: keep >=100 Hz so the notch is not lost
     hr = 60000.0 / ibi
     hr_smooth = pd.Series(np.where(valid, hr, np.nan)).rolling(10, center=True, min_periods=3).mean()
 
@@ -263,6 +287,14 @@ def main():
     f1 = overview_figure(t, ppg, peaks, ibi, t_ibi, valid, result["fs"])
     f1.savefig(f"{prefix}_overview.png", dpi=150)
     save_snapshots(t, ppg, peaks, args.window, prefix)
+    ab = average_beat(ppg, result["fs"])
+    if ab:
+        fa, (a1, a2) = plt.subplots(1, 2, figsize=(14, 4.5))
+        for b in ab["beats"]: a1.plot(ab["x"], b, color="g", alpha=0.1, lw=0.8)
+        a1.plot(ab["x"], ab["mean"], "k", lw=2); a1.set_title("Aligned beats + mean"); a1.set_xlabel("% of beat")
+        a2.plot(ab["x"], ab["apg"], color="m"); a2.axhline(0, color="gray", lw=0.5)
+        a2.set_title("Second derivative (APG)"); a2.set_xlabel("% of beat")
+        fa.tight_layout(); fa.savefig(f"{prefix}_morphology.png", dpi=150); plt.close(fa)
     print(f"Saved {prefix}_overview.png and {prefix}_zoom_*.png")
 
     if args.no_show:

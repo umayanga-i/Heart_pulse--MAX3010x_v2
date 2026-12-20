@@ -2,6 +2,8 @@
 import asyncio
 from datetime import datetime, timezone
 import io
+import csv
+import json
 import os
 from pathlib import Path
 import re
@@ -30,8 +32,20 @@ class Details(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=160)
     subject_name: str | None = Field(default=None, max_length=160)
     age: int | None = Field(default=None, ge=0, le=120, strict=True)
+    height_cm: float | None = Field(default=None, gt=0, le=300, allow_inf_nan=False)
+    weight_kg: float | None = Field(default=None, gt=0, le=1000, allow_inf_nan=False)
     gender: str = 'unspecified'
     notes: str | None = Field(default=None, max_length=5000)
+
+    @field_validator('age', mode='before')
+    @classmethod
+    def age_value(cls, v):
+        # Form clients may send integer ages as text; never truncate decimals.
+        if isinstance(v,str):
+            v = v.strip()
+            if not v: return None
+            if re.fullmatch(r'[0-9]+',v): return int(v)
+        return v
 
     @field_validator('name','subject_name','notes')
     @classmethod
@@ -146,8 +160,19 @@ def create_app(data_dir=None, app_password=None, esp_api_key=None, session_secre
 
     async def details_body(request, model):
         try: return model.model_validate(await request.json())
-        except (ValidationError,ValueError,TypeError):
-            raise HTTPException(400,'Invalid details. Age must be an integer from 0 to 120; check gender, text lengths and analysis times.')
+        except ValidationError as exc:
+            labels = {'age':'Age','height_cm':'Height (cm)','weight_kg':'Weight (kg)',
+                      'subject_name':'Subject name','gender':'Gender','notes':'Notes',
+                      'name':'Recording name','start':'Analysis start','end':'Analysis end'}
+            errors = []
+            for error in exc.errors():
+                field = str(error['loc'][0]) if error['loc'] else 'Details'
+                label = labels.get(field,field)
+                message = 'must be a whole number from 0 to 120' if field == 'age' else error['msg']
+                errors.append(f'{label}: {message}.')
+            raise HTTPException(400,' '.join(errors))
+        except (ValueError,TypeError):
+            raise HTTPException(400,'Invalid details. Send a JSON object with the subject fields.')
 
     async def do_analysis(rid, start=None, end=None, metadata=None):
         # Cancellation must not release the lock while a worker still uses Matplotlib.
@@ -204,18 +229,20 @@ def create_app(data_dir=None, app_password=None, esp_api_key=None, session_secre
     @app.post('/api/recordings',dependencies=[Depends(browser)],status_code=201)
     async def upload(request: Request):
         try:
-            async with request.form(max_files=1,max_fields=6,max_part_size=8192) as form:
+            async with request.form(max_files=1,max_fields=8,max_part_size=8192) as form:
                 file = form.get('file')
                 if not isinstance(file,UploadFile) or not (file.filename or '').lower().endswith('.csv'):
                     raise HTTPException(400,'Choose a .csv file with a numeric ir column.')
                 body = await file.read(LIMIT+1)
                 if len(body)>LIMIT: raise HTTPException(413,'Upload exceeds the 10 MB limit.')
-                values = {key:form[key] for key in ('name','subject_name','age','gender','notes') if key in form}
+                values = {key:form[key] for key in ('name','subject_name','age','height_cm','weight_kg','gender','notes') if key in form}
+                for key in ('height_cm','weight_kg'):
+                    if values.get(key) == '': values[key] = None
                 if 'age' in values:
                     try: values['age'] = int(values['age']) if values['age'] != '' else None
                     except (ValueError,TypeError): raise HTTPException(400,'Age must be an integer from 0 to 120.')
                 try: metadata = Details.model_validate(values).model_dump()
-                except ValidationError: raise HTTPException(400,'Invalid recording details; check age, gender and text lengths.')
+                except ValidationError: raise HTTPException(400,'Invalid recording details; check age, height, weight, gender and text lengths.')
                 metadata['name'] = metadata['name'] or Path(file.filename.replace('\\','/')).stem[:160] or 'Recording'
         except BodyTooLarge: raise
         metadata.update(source='web',device_id=None)
@@ -227,8 +254,9 @@ def create_app(data_dir=None, app_password=None, esp_api_key=None, session_secre
         async for chunk in request.stream():
             if len(content)+len(chunk)>LIMIT: raise HTTPException(413,'Upload exceeds the 10 MB limit.')
             content.extend(chunk)
-        filename = request.headers.get('X-Filename','recording.csv')
-        if not filename.lower().endswith('.csv'): raise HTTPException(400,'X-Filename must end in .csv.')
+        filename = request.headers.get('X-Filename')
+        if filename is not None and not filename.lower().endswith('.csv'):
+            raise HTTPException(400,'X-Filename must end in .csv.')
         device_id = request.headers.get('X-Device-Id','device')
         if len(device_id)>100: raise HTTPException(400,'Device ID is too long.')
         values = dict(subject_name=request.headers.get('X-Subject-Name'),gender=request.headers.get('X-Gender','unspecified'))
@@ -237,7 +265,10 @@ def create_app(data_dir=None, app_password=None, esp_api_key=None, session_secre
             except ValueError: raise HTTPException(400,'Age must be an integer from 0 to 120.')
         try: metadata = Details.model_validate(values).model_dump()
         except ValidationError: raise HTTPException(400,'Invalid age, gender or subject name.')
-        metadata.update(name=f'ESP_{device_id}_{datetime.now(timezone.utc):%Y-%m-%d_%H-%M-%S}',source='esp',device_id=device_id)
+        name = Path(filename.replace('\\','/')).name[:-4].strip()[:160] if filename else ''
+        if not name:
+            name = f'ESP_{device_id}_{datetime.now(timezone.utc):%Y-%m-%d_%H-%M-%S}'
+        metadata.update(name=name,source='esp',device_id=device_id)
         return await save_upload(content,metadata)
 
     @app.get('/api/recordings/{rid}',dependencies=[Depends(browser)])
@@ -300,6 +331,30 @@ def create_app(data_dir=None, app_password=None, esp_api_key=None, session_secre
                 body, media, filename = await run_in_threadpool((folder/'original.csv').read_bytes),'text/csv','original.csv'
             elif type == 'analysis_overview':
                 body, media, filename = await run_in_threadpool((generated/'analysis_overview.png').read_bytes),'image/png','analysis_overview.png'
+            elif type == 'all':
+                def full_archive():
+                    buffer = io.BytesIO()
+                    with zipfile.ZipFile(buffer,'w',compression=zipfile.ZIP_DEFLATED) as z:
+                        z.write(folder/'original.csv','original.csv')
+                        metadata = public(row)
+                        z.writestr('recording.json',json.dumps(metadata,ensure_ascii=False,indent=2,allow_nan=False))
+                        # JSON preserves exact text; protect CSV text from spreadsheet formulas.
+                        table = io.StringIO()
+                        writer = csv.writer(table)
+                        writer.writerow(metadata.keys())
+                        writer.writerow(["'"+v if isinstance(v,str) and v.lstrip().startswith(('=','+','-','@')) else v for v in metadata.values()])
+                        z.writestr('recording.csv',table.getvalue())
+                        for name in ('result.json','signal.npz','analysis_overview.png','analysis_zoom_start.png','analysis_zoom_middle.png','analysis_zoom_end.png'):
+                            z.write(generated/name,name)
+                        with np.load(generated/'signal.npz') as signal:
+                            table = io.StringIO()
+                            writer = csv.writer(table)
+                            writer.writerow(['time_seconds','ppg','is_peak'])
+                            peaks = set(signal['peaks'].tolist())
+                            writer.writerows((t,p,int(i in peaks)) for i,(t,p) in enumerate(zip(signal['t'],signal['ppg'])))
+                            z.writestr('waveform.csv',table.getvalue())
+                    return buffer.getvalue()
+                body,media,filename = await run_in_threadpool(full_archive),'application/zip',f'recording-{rid}.zip'
             elif type == 'analysis_zoom_zip':
                 def archive():
                     buffer = io.BytesIO()
@@ -309,7 +364,7 @@ def create_app(data_dir=None, app_password=None, esp_api_key=None, session_secre
                             z.write(file,file.name)
                     return buffer.getvalue()
                 body,media,filename = await run_in_threadpool(archive),'application/zip','analysis_zoom.zip'
-            else: raise HTTPException(400,'Choose original, analysis_overview or analysis_zoom_zip.')
+            else: raise HTTPException(400,'Choose original, analysis_overview, analysis_zoom_zip or all.')
         return Response(body,media_type=media,headers={'Content-Disposition':f'attachment; filename="{filename}"'})
 
     app.mount('/static',StaticFiles(directory=ROOT/'static'),name='static')

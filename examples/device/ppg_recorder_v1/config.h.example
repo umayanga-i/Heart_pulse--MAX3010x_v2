@@ -1,0 +1,38 @@
+#pragma once
+// ================== EDIT THESE ==================
+#define WIFI_SSID       "your-wifi-name"
+#define WIFI_PASS       "your-wifi-password"
+#define SERVER_URL      "http://192.168.1.50:5000/upload"   // use https:// in real deployments
+#define API_KEY         "change-me"
+#define UPLOAD_ENABLED  1          // 0 = only save to SD card
+#define KEEP_AFTER_UPLOAD 1        // 1 = move uploaded files to /sent (SD backup), 0 = delete
+
+// ---------------- recording -------------------
+#define SAMPLE_RATE_HZ  200        // 100 / 200 / 400
+#define REC_SECONDS     60         // 0 = record until the button is pressed again
+#define LED_BRIGHTNESS  0x5F       // target raw IR about 80,000-200,000, never 262,143
+#define FINGER_MIN_IR   30000
+#define SAT_IR          260000
+
+#define START_ON_SECOND_PRESS 1    // 1 = click wakes, 2nd click starts recording (click again to stop early); 0 = auto-start
+#define SD_SPI_HZ       1000000    // capped at 1 MHz; write retries use 400 kHz then 100 kHz
+
+// ---------------- battery ---------------------
+#define VBAT_DIVIDER    2.0f       // 220k + 220k -> x2 (calibrate with a multimeter)
+#define LOW_BATT_MV     3450
+
+// ---------------- cores -----------------------
+#define CORE_SENSOR     1          // MAX30102 acquisition (Arduino loop/setup already run here)
+#define CORE_IO         0          // OLED + SD card writer (+ Wi-Fi stack lives here)
+
+// ---------------- pins: ESP32-S3 SuperMini (verify with YOUR board) ----------------
+#define PIN_SENS_SDA    8          // I2C bus 0 (Wire)  -> MAX30102 only
+#define PIN_SENS_SCL    9
+#define PIN_OLED_SDA    5          // I2C bus 1 (Wire1) -> OLED only
+#define PIN_OLED_SCL    6
+#define PIN_SD_CS       10         // SPI -> microSD module
+#define PIN_SD_MOSI     11
+#define PIN_SD_SCK      12
+#define PIN_SD_MISO     13
+#define PIN_BTN         4          // button to GND + 10k pull-up to 3V3 (RTC pin, wakes from deep sleep)
+#define PIN_VBAT        1          // battery divider middle point (ADC1)

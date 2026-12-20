@@ -63,6 +63,10 @@ class Storage:
                 device_id TEXT, subject_name TEXT, age INTEGER, gender TEXT, notes TEXT,
                 fs REAL, duration REAL, total_samples INTEGER, mean_hr REAL, sdnn REAL, rmssd REAL,
                 analysis_start REAL, analysis_end REAL, status TEXT, generation TEXT NOT NULL)''')
+            columns = {row['name'] for row in db.execute('PRAGMA table_info(recordings)')}
+            for column in ('height_cm','weight_kg'):
+                if column not in columns:
+                    db.execute(f'ALTER TABLE recordings ADD COLUMN {column} REAL')
         # SQLite is the authority after a process interruption; repair canonical links.
         for row in self.list():
             self.point(row['id'], row['generation'])

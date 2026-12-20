@@ -4,6 +4,38 @@ Private browser viewer and ESP32 CSV upload service for **https://pleth.umayanga
 
 The research algorithm remains in `analyze.py`: second-order 0.5–5 Hz Butterworth, `filtfilt`, inversion, normalization, original peak criteria, IBI rejection and 10-beat smoothing. PRV from PPG is not ECG-HRV. Estimates are research outputs; the app does not classify diagnoses, motion artifacts or ectopic beats.
 
+## Reading the dashboard metrics
+
+The MAX30102 detects changes in blood volume in your finger. The time between two consecutive pulse peaks is an **inter-beat interval (IBI)**, measured in milliseconds (ms). Even at a steady average heart rate, these intervals can vary. The dashboard measures **pulse rate variability (PRV)** from the optical signal, not heart rate variability (HRV) measured by an ECG.
+
+| Dashboard metric | What it tells you |
+| --- | --- |
+| **Mean HR** (bpm) | Average pulse rate in beats per minute: 60,000 divided by the mean accepted IBI in ms. |
+| **SDNN** (ms) | How much the intervals vary across the whole analyzed period. Short for *standard deviation of normal-to-normal intervals*, calculated here as the sample standard deviation of accepted IBIs. |
+| **RMSSD** (ms) | How much intervals change from one to the next. Short for *root mean square of successive differences*. It emphasizes short-term variation. |
+| **Beats used / rejected** | How many intervals the analysis included or excluded. The separate **detected** count refers to pulse peaks, not intervals. |
+
+### Example: SDNN versus RMSSD
+
+Suppose six pulse peaks give five accepted intervals: **800, 850, 780, 820, 810 ms**. The mean interval is 812 ms, so Mean HR is **73.89 bpm**.
+
+- **SDNN = 25.88 ms** measures how spread out the five intervals are around 812 ms.
+- **RMSSD = 47.70 ms** uses the four successive changes: +50, −70, +40 and −10 ms. Square each change, average the squares, then take the square root: `√((50² + 70² + 40² + 10²) / 4)`.
+
+Reordering the same intervals leaves SDNN unchanged but can change RMSSD.
+
+### Why intervals are rejected
+
+A reading of **68 / 4** means the analysis used 68 of 72 intervals (94.4%) and rejected four. The dashboard shows **73 detected** because the first peak starts the first interval. Red crosses on the IBI chart mark rejected intervals.
+
+[The analyzer](analyze.py#L145-L167) compares each interval with the median of up to five intervals centered on it. It rejects an interval if it differs from that median by **20% or more**. For a median of 800 ms, 850 ms passes, but 640 ms and 960 ms are both rejected. The dashboard needs at least five detected peaks and two accepted intervals to report Mean HR, SDNN and RMSSD.
+
+Movement, poor finger contact, missed or extra peaks, and genuine rhythm changes can all affect the count. **Rejection is a filtering decision, not a diagnosis.** The analyzer removes rejected intervals before calculating RMSSD, so it can compare intervals on opposite sides of a rejected gap.
+
+### Comparing recordings
+
+Keep your finger still, use consistent pressure and compare recordings of the same duration under similar resting conditions. Check the waveform and rejected intervals before interpreting a change. Noise can inflate variability, so higher values are not necessarily better. SDNN is especially sensitive to recording length: avoid comparing a 90-second result directly with a five-minute or 24-hour reference value.
+
 ## Run locally with Python 3.12
 
 On Ubuntu 24.04, install Python support if needed (`sudo apt install python3.12-venv`). From the project directory:
@@ -39,6 +71,16 @@ Interactive CLI needs Tk (usually `python3-tk`) or another installed GUI backend
 
 ## CSV and resource limits
 
+### What the ESP saves
+
+The ESP v2 firmware saves **raw red and infrared (IR) readings** from the MAX30102. It does not smooth, normalize, or filter the signal before writing the CSV.
+
+- **On the ESP:** [Sensor averaging is disabled](examples/device/ppg_recorder_v2/ppg_recorder_s3/ppg_recorder_s3.ino#L599). The firmware [reads the 18-bit values and stores them in RAM](examples/device/ppg_recorder_v2/ppg_recorder_s3/ppg_recorder_s3.ino#L390-L419). Saturated and low-IR readings are counted for diagnostics, not removed from the CSV.
+- **In the CSV:** Each row has `host_time,idx,red,ir`. Despite its name, [`host_time`](examples/device/ppg_recorder_v2/ppg_recorder_s3/ppg_recorder_s3.ino#L288-L296) is calculated from the sample index and configured sample rate, not measured separately for each sample.
+- **On the server:** [The analysis code](analyze.py#L144-L149) applies a **0.5–5 Hz band-pass filter** to the IR signal, inverts it, and normalizes it for analysis. This does not change the original CSV.
+
+### Accepted CSV format
+
 ```csv
 # fs_measured=198.7 fs_nominal=200
 idx,host_time,ir
@@ -63,19 +105,20 @@ All browser routes use a signed, 12-hour HttpOnly, SameSite=Strict cookie. Produ
 | `GET /healthz` | Public readiness check; returns `{"status":"ok"}` without recording information. |
 | `POST /api/login` | Checks JSON `{password}` and sets the browser session cookie. |
 | `POST /api/logout` | Clears the browser cookie. |
-| `POST /api/recordings` | Uploads multipart `file`; optional `name`, `subject_name`, `age`, `gender`, `notes`. Returns 201 and a unique ID. |
+| `POST /api/recordings` | Uploads multipart `file`; optional `name`, `subject_name`, `age`, `height_cm`, `weight_kg`, `gender`, `notes`. Returns 201 and a unique ID. |
 | `POST /api/esp/upload` | Accepts raw CSV plus `X-API-Key`; optional device/subject/age/gender/filename headers. Returns 201 and an ID. |
 | `GET /api/recordings` | Lists saved recordings, newest first, with metadata and current summary values. |
 | `GET /api/recordings/{id}` | Returns subject details and display-sized chart data, summary and warnings under `analysis`. |
-| `PATCH /api/recordings/{id}` | Renames or changes `subject_name`, `age`, `gender`, `notes`; omitted fields stay unchanged. |
+| `PATCH /api/recordings/{id}` | Renames or changes `subject_name`, `age`, `height_cm`, `weight_kg`, `gender`, `notes`; omitted fields stay unchanged. |
 | `POST /api/recordings/{id}/reanalyze` | Applies JSON `{start,end}` in seconds; null clears a boundary. Failed analysis preserves the previous files/result. |
 | `GET /api/recordings/{id}/signal?start=0&window=10` | Extra viewer endpoint: reads the requested waveform window and exact detected peaks. |
 | `GET /api/recordings/{id}/download?type=original` | Downloads the exact uploaded CSV bytes. |
 | Same download path, `type=analysis_overview` | Downloads the overview PNG. |
 | Same download path, `type=analysis_zoom_zip` | Downloads start/middle/end zoom PNGs in a ZIP. |
+| Same download path, `type=all` | Exports one recording: original CSV, saved subject details in JSON/CSV (height in cm, weight in kg), analysis JSON, full-resolution waveform CSV/NPZ, and all PNGs. Use **Save & export all data** in Subject details to save edits before downloading. |
 | `DELETE /api/recordings/{id}` | Permanently removes that recording's metadata and files. The UI asks for confirmation. |
 
-IDs must be UUID4. Age is an integer 0–120; gender is `male`, `female`, `other` or `unspecified`. UTC upload times are displayed in the browser's local timezone. ESP default name: `ESP_<deviceid>_<YYYY-MM-DD_HH-MM-SS>` (UTC).
+IDs must be UUID4. Age is an integer 0–120; gender is `male`, `female`, `other` or `unspecified`. UTC upload times are displayed in the browser's local timezone. ESP uploads use the device filename without the CSV extension as the portal name: `X-Filename: r0025.csv` appears as `r0025`. Without a filename, the name defaults to `ESP_<deviceid>_<YYYY-MM-DD_HH-MM-SS>` (UTC).
 
 Run examples in a trusted terminal. Use a temporary cookie file with permissions 600; do not save credentials in shell history. With local `.env` already loaded:
 

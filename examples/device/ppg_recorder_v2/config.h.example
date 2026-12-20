@@ -15,11 +15,18 @@
 #define SAT_IR          260000
 
 #define START_ON_SECOND_PRESS 1    // 1 = click wakes, 2nd click starts recording (click again to stop early); 0 = auto-start
-#define SD_SPI_HZ       4000000    // keep 4 MHz; 20 MHz is unreliable with jumper wires
+#define SD_SPI_HZ       1000000    // capped at 1 MHz; write retries use 400 kHz then 100 kHz
 
 // ---------------- battery ---------------------
 #define VBAT_DIVIDER    2.0f       // 220k + 220k -> x2 (calibrate with a multimeter)
 #define LOW_BATT_MV     3450
+
+// -1: native USB data host only (Hardware CDC and JTAG; wake with BTN first).
+// For wall chargers, power banks and deep-sleep wake on insertion, wire a free
+// RTC pin, e.g. USB VBUS -- 22k -- GPIO2 -- 33k -- GND, then set this to 2.
+// Use USB-only 5V VBUS, not a battery-backed rail. Never wire 5V directly to a GPIO.
+// "Charging" means USB present, not a measurement of battery charge current.
+#define PIN_USB_SENSE   -1
 
 // ---------------- cores -----------------------
 #define CORE_SENSOR     1          // MAX30102 acquisition (Arduino loop/setup already run here)
@@ -36,8 +43,3 @@
 #define PIN_SD_MISO     13
 #define PIN_BTN         4          // button to GND + 10k pull-up to 3V3 (RTC pin, wakes from deep sleep)
 #define PIN_VBAT        1          // battery divider middle point (ADC1)
-
-// ---------------- internals -------------------
-#define RING_SIZE       4096       // samples shared between cores (power of 2, = 20 s at 200 Hz)
-#define WAVE_DEC        (SAMPLE_RATE_HZ / 50)    // OLED waveform: 50 points/s
-#define BEAT_DEC        (SAMPLE_RATE_HZ / 100)   // library beat detector expects ~100 Hz

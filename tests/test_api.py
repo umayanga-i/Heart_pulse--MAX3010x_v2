@@ -1,4 +1,6 @@
 import io
+import csv
+import json
 import zipfile
 import pytest
 from fastapi.testclient import TestClient
@@ -24,6 +26,74 @@ def login(client):
 
 def upload(client, path):
     return client.post('/api/recordings', files={'file':('same.csv',path.read_bytes(),'text/csv')})
+
+
+def test_subject_measurements_and_full_export(client, settings, csv_factory):
+    login(client)
+    path = csv_factory()
+    rid = upload(client, path).json()['id']
+    url = f'/api/recordings/{rid}'
+    details = {'subject_name':'Demo', 'height_cm':172.5, 'weight_kg':68.4, 'notes':'=SUM(1,2)'}
+    assert client.patch(url,json=details).status_code == 200
+    for key in ('height_cm','weight_kg'):
+        for value in (0,-1,'NaN','Infinity',1001):
+            assert client.patch(url,json={key:value}).status_code == 400
+    response = client.get(url+'/download?type=all')
+    assert response.status_code == 200
+    assert response.headers['content-type'] == 'application/zip'
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        assert archive.read('original.csv') == path.read_bytes()
+        metadata = json.loads(archive.read('recording.json'))
+        for key,value in details.items(): assert metadata[key] == value
+        rows = list(csv.DictReader(io.StringIO(archive.read('recording.csv').decode())))
+        assert rows[0]['height_cm'] == '172.5'
+        assert rows[0]['notes'] == "'=SUM(1,2)"
+        waveform = list(csv.DictReader(io.StringIO(archive.read('waveform.csv').decode())))
+        assert len(waveform) == 6000
+        assert any(row['is_peak'] == '1' for row in waveform)
+        assert json.loads(archive.read('result.json'))['summary']
+        assert archive.read('signal.npz').startswith(b'PK')
+        for suffix in ('overview','zoom_start','zoom_middle','zoom_end'):
+            assert archive.read(f'analysis_{suffix}.png').startswith(b'\x89PNG')
+    with TestClient(create_app(**settings)) as restarted:
+        assert restarted.get(url+'/download?type=all').status_code == 401
+        login(restarted)
+        saved = restarted.get(url).json()
+        assert saved['height_cm'] == 172.5 and saved['weight_kg'] == 68.4
+    assert client.patch(url,json={'height_cm':None,'weight_kg':None}).status_code == 200
+    assert client.get(url).json()['height_cm'] is None
+
+
+def test_measurements_migrate_existing_database(tmp_path):
+    import sqlite3
+    from app.storage import Storage
+    with sqlite3.connect(tmp_path/'recordings.sqlite3') as db:
+        db.execute('CREATE TABLE recordings (id TEXT, created_at TEXT)')
+    storage = Storage(tmp_path)
+    with storage.connect() as db:
+        columns = {row['name'] for row in db.execute('PRAGMA table_info(recordings)')}
+    assert {'height_cm','weight_kg'} <= columns
+    Storage(tmp_path)  # Migration is safe to repeat.
+
+
+def test_age_twelve_and_specific_validation_errors(client, csv_factory):
+    login(client)
+    rid = upload(client,csv_factory()).json()['id']
+    url = f'/api/recordings/{rid}'
+    form = dict(subject_name='',age=12,height_cm=None,weight_kg=None,gender='unspecified',notes='')
+    for age in (12,'12',' 12 '):
+        response = client.patch(url,json={**form,'age':age})
+        assert response.status_code == 200, response.text
+        assert response.json()['age'] == 12
+    for age in (12.5,'12.5',True,121,-1):
+        response = client.patch(url,json={'age':age})
+        assert response.status_code == 400
+        assert response.json()['detail'].startswith('Age:')
+    response = client.patch(url,json={**form,'weight_kg':0})
+    assert response.status_code == 400
+    assert 'Weight (kg):' in response.json()['detail']
+    assert 'Age:' not in response.json()['detail']
+    assert client.get(url).json()['age'] == 12
 
 
 def test_browser_lifecycle(client, settings, csv_factory):
@@ -79,6 +149,16 @@ def test_esp_auth_and_upload(client, csv_factory):
     assert detail['source'] == 'esp'
     assert detail['name'].startswith('ESP_demo_')
     assert detail['age'] == 25
+
+
+def test_esp_filename_is_portal_name(client, csv_factory):
+    response = client.post('/api/esp/upload', content=csv_factory().read_bytes(), headers={
+        'X-API-Key':'test-device-key', 'X-Device-Id':'demo', 'X-Filename':'r0025.csv',
+    })
+    assert response.status_code == 201, response.text
+    login(client)
+    assert client.get('/api/recordings').json()[0]['name'] == 'r0025'
+    assert client.get('/api/recordings/'+response.json()['id']).json()['name'] == 'r0025'
 
 
 def test_validation_and_bounds(client, csv_factory):

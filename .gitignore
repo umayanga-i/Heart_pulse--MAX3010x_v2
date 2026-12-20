@@ -11,4 +11,4 @@ playwright-report/
 test-results/
 *.tar.gz
 .examples/esp32.ino
-/examples/device/ppg_recorder_s3/config.h
+/examples/device/**/config.h
