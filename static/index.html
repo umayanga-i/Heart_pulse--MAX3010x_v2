@@ -2,14 +2,14 @@
 <html lang="en">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="color-scheme" content="light dark"><title>Pleth · PPG recordings</title>
+  <meta name="color-scheme" content="light dark"><title>Pulse View · PPG recordings</title>
   <link rel="icon" href="data:,"><link rel="stylesheet" href="/static/styles.css">
   <script defer src="/static/vendor/plotly-3.4.0.min.js"></script>
   <script defer src="/static/charts.js"></script><script defer src="/static/app.js"></script>
 </head>
 <body>
 <header class="topbar">
-  <div class="brand"><button id="drawer-open" class="mobile" aria-label="Open recordings" aria-expanded="false" aria-controls="sidebar">☰</button><span class="brandmark" aria-hidden="true">∿</span><strong>Pleth</strong><span class="tagline">PPG recording viewer</span></div>
+  <div class="brand"><button id="drawer-open" class="mobile" aria-label="Open recordings" aria-expanded="false" aria-controls="sidebar">☰</button><span class="brandmark" aria-hidden="true">∿</span><strong>Pulse View</strong><span class="tagline">PPG recording viewer</span></div>
   <div class="actions"><button id="theme" aria-label="Switch color theme">Dark mode</button><button id="logout" hidden>Sign out</button></div>
 </header>
 <div id="backdrop" hidden></div>
@@ -45,5 +45,5 @@
 </main>
 </div>
 <div id="saved-toast" class="saved-toast" role="status" hidden>Subject details saved</div>
-<dialog id="login-dialog" aria-labelledby="login-heading"><form id="login-form"><div class="brandmark" aria-hidden="true">∿</div><h1 id="login-heading">Welcome to Pleth</h1><p class="muted">Sign in to your private recording library.</p><label>Password<input id="password" type="password" autocomplete="current-password" required autofocus></label><p id="login-error" class="error" role="alert" hidden></p><button type="submit" class="primary">Sign in</button></form></dialog>
+<dialog id="login-dialog" aria-labelledby="login-heading"><form id="login-form"><div class="brandmark" aria-hidden="true">∿</div><h1 id="login-heading">Welcome to Pulse View</h1><p class="muted">Sign in to your private recording library.</p><label>Password<input id="password" type="password" autocomplete="current-password" required autofocus></label><p id="login-error" class="error" role="alert" hidden></p><button type="submit" class="primary">Sign in</button></form></dialog>
 </body></html>
